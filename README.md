@@ -7,11 +7,12 @@ Git records *what* changed. `why` records *why* an agent created, updated, or de
 
 | When | Hook | What happens |
 |---|---|---|
-| Session starts | SessionStart | Snapshot the working tree (to detect shell edits) and inject a short primer: reasons arrive automatically, don't read raw `.why/*.jsonl` |
-| Agent edits a file | PostToolUse Edit/Write | Record which lines changed (only the changed ones, plus removed lines as deletions); ask for the reason |
-| Agent runs a shell command | PostToolUse Bash | Compare the tree with the snapshot: `sed -i`, scripts, generators, `rm`, `mv` are caught like edits. Scratch files created and removed in the session are ignored. Shell *reads* (`cat`, `head`, `sed -n a,bp`, `grep -n`, ...) get reasons too, narrowed to the lines shown |
+| Session starts | SessionStart | Snapshot the working tree (to detect shell edits) and HEAD; read commits made since the last session (see Git history); inject a short primer: reasons arrive automatically, don't read raw `.why/*.jsonl` |
+| Agent edits a file | PostToolUse Edit/Write | Record which lines changed (only the changed ones, plus removed lines as deletions); ask for the reason. If the edit made recorded reasons outdated, list them (a `user` one: stop and ask the user) and record the new reason as superseding them |
+| Agent runs a shell command | PostToolUse Bash | Compare the tree with the snapshot and HEAD: `sed -i`, scripts, generators, `rm`, `mv`, and edits committed in the same command are caught like edits; git rearranging code (`stash`, `checkout`, `pull`, `merge`, `rebase`, `reset`) asks for nothing. Scratch files created and removed in the session are ignored. Shell *reads* (`cat`, `head`, `sed -n a,bp`, `grep -n`, ...) get reasons too, narrowed to the lines shown |
 | Agent reads a file | PostToolUse Read | If recorded reasons cover the lines read, inject them after the file content; otherwise nothing |
-| Agent tries to finish | Stop | If this session left changes without a reason, block (at most twice per turn, so it never loops) and list them |
+| Agent tries to finish | Stop | If this session left changes without a reason, block (at most twice per turn, so it never loops) and list them. If it changed nothing but ended by citing a `user` reason it was shown (it stopped on a conflict or advised against a change), ask once for a `decision:` record |
+| A subagent tries to finish | SubagentStop | The same, for that subagent's own changes: the subagent that made them explains them, recorded `by: subagent:<type>` |
 
 Reasons are tied to the **text** of the lines, not line numbers: they follow code that moves,
 survive edits to neighbouring lines, and disappear once their own lines change (outdated).
@@ -41,6 +42,11 @@ from, and quoted sources are checked mechanically against the session transcript
 | `choice` | `choice: <reason>` (default) | not checkable: shown as unverified |
 | choice for a user goal | automatic | a `user` quote that doesn't mention anything on the lines it's attached to (no shared term between the user's sentence and the code) describes the *goal*, not the *means*: it's stored as `choice (unverified) for user goal "<quote>"`. "Two terminals" says nothing about `PRAGMA journal_mode=WAL`, so WAL stays an unverified choice even when justified with the user's words |
 | none | `no reason given: <what was asked>` | the user gave no reason; stated instead of guessed |
+| cited `user` | `user: "<words of a recorded user reason>" <reason>` | a quote that isn't in this session but is in a `user` reason recorded earlier (same meaning rules) cites it: shown as `user "..." (recorded <date>)` and linked to that entry. A later session can rely on a requirement the user stated before |
+| `commit` | automatic | a commit made outside an agent session (a person, another tool) that changed code without reasons: its message, attached to the lines it changed, `commit <sha> by <author> (unverified)` |
+
+`decision: <reason>` (on a `file::"code"` target) records a decision made without changing code:
+what was asked, what was advised, what is still open. It is shown on its line like any reason.
 
 What the next agent sees:
 
@@ -58,6 +64,29 @@ L36 found "database is locked": WAL on a fresh DB lost a concurrent write
 
 Reasons are one line of at most 400 characters. Everything shown is collapsed to one line with `<`
 and `>` escaped, so a stored reason can't close the `<why>` block or pose as a system message.
+
+## Git history
+
+Git moves code too, so `why` reads it:
+
+- **Reasons follow commits.** `why blame <file>` puts each line's last commit next to the reasons
+  covering it and the commit each reason came in (from `git blame` of the `.why` file, so nothing
+  extra is stored). `why show <file> --at <rev>` shows the reasons as they were at a revision;
+  `why diff A..B` lists reasons added and reasons that stopped applying between two revisions
+  (`why diff` alone: HEAD vs the working tree), e.g. for a PR description.
+- **Commits made outside a session** (a person, another tool) are read at the next SessionStart, or
+  on the next shell command when HEAD moved during a session: each commit that changed code lines
+  without a covering reason gets its message recorded on those lines, and supersedes the reasons it
+  made outdated. Nothing before `why init` is replayed.
+- **Reverts keep the tried approach.** Reverting a commit also reverts the lines it added to `.why`;
+  `why` puts them back, marked `reverted in <sha>`, and records the revert. `why deleted <text>`
+  finds them. An agent that reverts is asked why the approach was abandoned.
+- **Renames by git** (`git mv`, an IDE, a merge from a branch that renamed the file) are followed with
+  git's rename history: the reasons are carried to the new path when read.
+
+**Supersede.** Every entry has an `id`. A change that makes recorded reasons outdated, made by an agent
+(Edit, Write or a shell command) or by a commit, stores `supersedes: [ids]`, and `why log` shows both
+ends: `supersedes #a1b2c3d4` and `superseded by #...: <new reason>`.
 
 ## Install
 
@@ -86,10 +115,14 @@ why add <target> "<reason>" [...]   record one or more reasons; <target> is:
                                       <file>          the whole file
                                       <file>::"text"  the one line containing text (preferred)
                                       <file>:a-b      lines a-b
-why show <file> [--lines a-b]       print reasons for a file's current lines
-why log <file>[:a-b]                full history: every reason ever recorded, marked current, OUTDATED
-                                    (with what the lines were), deleted code (with the removed text), moved
-why deleted [text]                  search removed code and removed files across the repo, with reasons
+why show <file> [--lines a-b] [--at <rev>]
+                                    print reasons for a file's lines, now or at a revision
+why log <file>[:a-b]                full history, oldest first: every reason ever recorded with its id,
+                                    marked current, OUTDATED (with what the lines were), deleted code (with
+                                    the removed text), moved, reverted, commits; supersede links and evidence
+why blame <file>[:a-b]              each line's last commit with the reasons covering it and their commits
+why diff [A[..B]]                   reasons added / no longer applying between revisions
+why deleted [text]                  search removed code, removed files and reverted commits, with reasons
 why pending [dir]                   list changes still waiting for a reason
 ```
 
@@ -105,13 +138,18 @@ variable is set (`CLAUDECODE`, `AI_AGENT`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_SAND
 `.why/<path>.jsonl`, one JSON object per line, e.g.
 
 ```json
-{"op": "note", "lines": [10, 10], "text": "MAX_TITLE = 120", "ctx": ["", "ID_LENGTH = 6"],
+{"id": "0804585d", "op": "note", "lines": [10, 10], "text": "MAX_TITLE = 120", "ctx": ["", "ID_LENGTH = 6"],
  "why": "shown in a phone widget that truncates longer text", "source": "user",
- "quote": "Titles are limited to 120 characters", "at": "2026-09-29", "by": "agent", "session": "..."}
+ "quote": "Titles are limited to 120 characters", "at": "2026-09-29T14:03:11", "by": "agent", "session": "..."}
 ```
 
-`op`: `create`, `rewrite`, `update`, `delete` (with `removed` text), `delete-file`, `note`.
-Working state lives in `.why/.pending/` (git-ignored): pending changes and the session snapshot.
+`op`: `create`, `rewrite`, `update`, `delete` (with `removed` text), `delete-file`, `note`, `decision`;
+history only: `moved`, `reverted`, `commit-file`. Optional fields: `supersedes`, `via` (a cited user
+reason), `evidence` (the command behind a `found` quote), `reverted_in`, `commit`, `moved_from`.
+Every entry records its `session`, so it can be traced to the transcript. Commits aren't stored:
+`git blame` of the `.why` file gives them.
+Working state lives in `.why/.pending/` (git-ignored): pending changes, the session snapshot, and the
+last HEAD `why` saw.
 
 **Secrets.** `.why/` is committed and keeps removed code, so secrets are replaced with `<redacted>`
 before anything is written (code text, removed text, neighbours, quotes, reasons, evidence commands):
@@ -127,6 +165,11 @@ attached to a line that holds a secret.
 - When any line in a recorded range changes, the whole reason is hidden (conservative).
 - Changes made by a human in an editor between agent commands are attributed to the next shell command.
 - Hook errors never block the agent; they are logged to `~/.cache/why/errors.log`.
+- A reason recorded after its code was committed lands in the next commit.
+- Commits outside sessions are read up to 200 at a time; merge commits themselves are skipped (the
+  commits they bring are read). Commit messages are unverified, like `choice`.
+- The decision prompt fires only when the agent's last message cites a `user` reason shown in the
+  session; other decisions without edits are recorded only if the agent chooses to.
 - Checks are heuristics. A negation more than three words before a quote isn't seen ("I don't think
   we should use floats"); hex-only keys (random-looking hex has lower entropy than the cutoff) and
   secrets in unquoted values aren't redacted; `human` can be faked by an agent that allocates a

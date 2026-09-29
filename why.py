@@ -11,11 +11,16 @@ Commands:
                                   record reasons; <target> is a pending id from the hook,
                                   <file> (whole file), <file>:a-b (lines a-b), or
                                   <file>::"<text>" (the one line containing text)
-  why show <file> [--lines a-b]   print reasons for a file's current lines
-  why log <file>[:a-b]            full history of a file's reasons: current, outdated, deleted code, moved
-  why deleted [text]              removed code and removed files across the repo, with their reasons
+  why show <file> [--lines a-b] [--at <rev>]
+                                  print reasons for a file's lines (now, or at a git revision)
+  why log <file>[:a-b]            full history of a file's reasons: current, outdated, deleted code, moved,
+                                  superseded, reverted, commits made without reasons
+  why blame <file>[:a-b]          each line's last commit with the reasons covering it and their commits
+  why diff [<rev>[..<rev>]]       reasons added and no longer applying between revisions (default: HEAD
+                                  vs the working tree)
+  why deleted [text]              removed code, removed files and reverted commits, with their reasons
   why pending [dir]               list changes still waiting for a reason
-  why hook start|stop|read|edit|bash   Claude Code hook entry points (JSON on stdin)
+  why hook start|stop|subagentstop|read|edit|bash   Claude Code hook entry points (JSON on stdin)
   why hook precommit              git pre-commit hook: stages .why/ for the committed files
 
 Reasons carry their source, and quoted sources are checked against the session transcript:
@@ -23,6 +28,9 @@ Reasons carry their source, and quoted sources are checked against the session t
   found: "<exact command/test output>" <reason>  learned from evidence
   choice: <reason>                               the agent's own judgment (default; unverified)
   no reason given: <what was asked>
+  decision: <reason>                             a decision made without changing code (with a
+                                                 file::"code" target): what was asked, advised, open
+A user quote may also cite a user requirement recorded in an earlier session.
 """
 
 import datetime
@@ -53,13 +61,15 @@ IGNORED_NAMES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "composer.lock",
     "poetry.lock", "Gemfile.lock", "go.sum", "bun.lockb",
 }
-FILE_OPS = ("create", "rewrite", "delete-file", "note")
+FILE_OPS = ("create", "rewrite", "delete-file", "note", "decision")
+HISTORY_OPS = ("moved", "reverted", "commit-file")  # history only: never shown as a current reason
 
 
 # ---------- repo + paths ----------
 
 def git(root, *args):
-    r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
     return r.returncode, r.stdout
 
 
@@ -128,10 +138,28 @@ def append(root, rel, entry):
     p = why_path(root, rel)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     entry, n = redact_entry(entry)
+    entry.setdefault("id", entry_id(entry))
     if n:
         print(f"why: redacted {n} secret(s) before recording reasons for {rel}", file=sys.stderr)
     with open(p, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def entry_id(e):
+    """A reason's identity: kept when the reason is carried to another file, cited, or superseded."""
+    return e.get("id") or hashlib.sha1(json.dumps({k: v for k, v in e.items() if k != "id"}, sort_keys=True,
+                                                  ensure_ascii=False).encode()).hexdigest()[:8]
+
+
+def parse_jsonl(text):
+    out = []
+    for line in (text or "").split("\n"):
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
 
 
 # .why is committed, and it keeps removed code: a secret deleted from the code must not live on there.
@@ -299,24 +327,25 @@ def context_of(lines, start, end):
 
 # ---------- show ----------
 
-def reasons(root, rel, windows=None):
+def reasons(root, rel, windows=None, entries=None, lines=None):
     """Current reasons for `rel` as [(key, text)], optionally only those overlapping `windows`
     [(a, b), ...] (b may be None). Identical reasons are shown once with all their line ranges.
     Over MAX_ITEMS, reasons with a verified source outrank deletions, which outrank choices;
-    returns (items, number omitted) so the cut is never silent."""
-    entries = load(root, rel)
+    returns (items, number omitted) so the cut is never silent. `entries` and `lines` default to
+    the working tree; pass them to compute reasons at another revision."""
+    entries = load(root, rel) if entries is None else entries
     if not entries:
         return [], 0
-    lines = read_lines(os.path.join(root, rel))
+    lines = read_lines(os.path.join(root, rel)) if lines is None else lines
     groups = {}
     for e in entries:
         op, why = e.get("op"), e.get("why", "")
-        if op == "moved":
-            continue  # history only: this reason now lives in another file
+        if op in HISTORY_OPS:
+            continue  # history only (moved elsewhere, reverted, a commit without line detail)
         src = source_label(e)
         prio = 0 if e.get("source") in ("user", "found", "human") else (1 if op == "delete" else 2)
         if op in FILE_OPS and "text" not in e:
-            label = "file previously deleted" if op == "delete-file" else f"file {op}"
+            label = "file previously deleted" if op == "delete-file" else ("file" if op == "decision" else f"file {op}")
             groups[("file", label, src, why)] = {"locs": [], "prio": -1, "first": 0}
             continue
         if lines is None:
@@ -361,11 +390,15 @@ def reasons(root, rel, windows=None):
 
 def source_label(e):
     src = e.get("source")
+    pre = "decision, " if e.get("op") == "decision" else ""
     if src in ("user", "found"):
-        return f'{src} "{clean(e.get("quote", ""))}"'
+        cited = f" (recorded {clean(e.get('via_at') or '?')[:10]})" if e.get("via") else ""
+        return f'{pre}{src} "{clean(e.get("quote", ""))}"{cited}'
     if src == "choice":
-        return f'choice (unverified) for user goal "{clean(e["goal"])}"' if e.get("goal") else "choice (unverified)"
-    return "human" if src == "human" else ""
+        return pre + (f'choice (unverified) for user goal "{clean(e["goal"])}"' if e.get("goal") else "choice (unverified)")
+    if src == "commit":
+        return f"commit {clean(e.get('commit', ''))[:9]} by {clean(e.get('by', '?'))} (unverified)"
+    return pre + ("human" if src == "human" else "")
 
 
 def clean(text):
@@ -388,11 +421,17 @@ def render(rel, items, omitted=0):
 
 
 def unseen(root, rel, items, inp):
-    """Drop reasons already shown in this session (the list resets at SessionStart, incl. compaction)."""
+    """Drop reasons already shown in this session (the list resets at SessionStart, incl. compaction).
+    Remembers the user quotes shown, so Stop can tell when the agent ends by citing one."""
     st = load_state(root, inp)
     shown = st.setdefault("shown", {}).setdefault(rel, [])
     fresh = [(k, t) for k, t in items if hashlib.sha1(repr(k).encode()).hexdigest()[:12] not in shown]
     shown.extend(hashlib.sha1(repr(k).encode()).hexdigest()[:12] for k, _ in fresh)
+    quotes = st.setdefault("shown_quotes", [])
+    for k, _ in fresh:
+        m = re.match(r'(?:.* for user goal |(?:decision, )?user )"(.+)"(?: \(recorded [^)]*\))?$', k[-2] if len(k) >= 3 else "")
+        if m and m.group(1) not in quotes and len(quotes) < 50:
+            quotes.append(m.group(1))
     save_json(state_path(root), st)
     return fresh
 
@@ -417,15 +456,50 @@ def short_cmd():
 
 def new_pending(root, entries, inp, desc=""):
     pid = secrets.token_hex(3)
-    save_json(os.path.join(pending_dir(root), pid + ".json"),
-              {"entries": entries, "session": inp.get("session_id", ""), "transcript": inp.get("transcript_path"),
-               "desc": desc})
+    rec = {"entries": entries, "session": inp.get("session_id", ""), "transcript": inp.get("transcript_path"),
+           "desc": desc}
+    if inp.get("agent_id"):  # a subagent made this change: it is asked, and blocked, itself
+        rec.update({"agent": inp["agent_id"], "agent_type": inp.get("agent_type", "")})
+    save_json(os.path.join(pending_dir(root), pid + ".json"), rec)
+    st = load_state(root, inp)
+    st["changed"] = True
+    save_json(state_path(root), st)
     return pid
+
+
+def invalidated(root, rel, before, after):
+    """Reasons this change made outdated: current on the `before` lines, gone from the `after` lines."""
+    out = {}
+    for e in load(root, rel):
+        text = e.get("text")
+        if e.get("op") in HISTORY_OPS or e.get("op") == "delete" or not text or not text.strip():
+            continue
+        hint = (e.get("lines") or [1])[0]
+        pos = locate(before, text, hint, e.get("ctx"))
+        if pos and not locate(after, text, hint, e.get("ctx")):
+            out[entry_id(e)] = (pos, e)
+    return sorted(out.values(), key=lambda p: (p[1].get("source") not in ("user", "found"), p[0]))
+
+
+def supersede(entries, rel, gone):
+    """Mark this change's entries as superseding the reasons it made outdated, and say so to the agent."""
+    if not gone:
+        return ""
+    ids = [entry_id(e) for _, e in gone]
+    for e in entries:
+        if e.get("file") == rel and e["op"] in ("update", "rewrite", "delete"):
+            e["supersedes"] = sorted(set(e.get("supersedes", []) + ids))
+    listing = "\n".join(f"  L{pos} {source_label(e)}: {clean(e.get('why', ''))}" for pos, e in gone[:8])
+    user = any(e.get("source") == "user" for _, e in gone)
+    return (f"\nThis change to {rel} made recorded reasons outdated:\n{listing}\n"
+            + ("A user reason is the user's own requirement: unless the user asked for this change, stop and "
+               "ask them, quoting it. " if user else "")
+            + "Your reason must say why the old one no longer holds; it is recorded as superseding it.")
 
 
 def pending_records(root):
     pd = pending_dir(root)
-    names = sorted(n for n in os.listdir(pd) if n.endswith(".json") and n != "state.json") if os.path.isdir(pd) else []
+    names = sorted(n for n in os.listdir(pd) if n.endswith(".json") and n not in ("state.json", "seen.json")) if os.path.isdir(pd) else []
     return [(n[:-5], os.path.join(pd, n), load_json(os.path.join(pd, n)) or {}) for n in names]
 
 
@@ -555,11 +629,13 @@ def hook_edit(inp):
         return
     note_baseline(root, rel, inp)
 
+    gone = invalidated(root, rel, original.split("\n"), lines) if original is not None else []
     if tool == "Write":
         moved = carried_note(rel, carry_reasons(root, rel, inp.get("session_id", "")))
         op = "rewrite" if tr.get("type") == "update" or (tr.get("type") is None and original) else "create"
-        pid = new_pending(root, [{"op": op, "file": rel, "lines": [1, len(lines)]}], inp,
-                          f"{'created' if op == 'create' else 'rewrote'} {rel}")
+        entries = [{"op": op, "file": rel, "lines": [1, len(lines)]}]
+        moved += supersede(entries, rel, gone)
+        pid = new_pending(root, entries, inp, f"{'created' if op == 'create' else 'rewrote'} {rel}")
         note = ""
         prior = [e for e in load(root, rel) if e.get("op") == "delete-file"]
         if prior and op == "create":
@@ -575,6 +651,7 @@ def hook_edit(inp):
         desc += d
     added = {n for e in entries if e["op"] == "update" for n in range(e["lines"][0], e["lines"][1] + 1)}
     moved = carried_note(rel, carry_reasons(root, rel, inp.get("session_id", ""), region=added))
+    moved += supersede(entries, rel, gone)
     if not entries:
         if moved:
             emit(moved.strip())
@@ -630,7 +707,7 @@ def carry_reasons(root, dest, session, only_from=None, region=None):
                     flat = stored_form(lines)
                     gaps = [i for i in range(1, len(flat)) if flat[i - 1] == ctx[0].strip() and flat[i] == ctx[1].strip()]
                     if len(gaps) == 1 and (region is None or gaps[0] in region or gaps[0] + 1 in region):
-                        append(root, dest, {**e, "lines": [gaps[0], gaps[0]], "moved_from": src,
+                        append(root, dest, {**e, "id": entry_id(e), "lines": [gaps[0], gaps[0]], "moved_from": src,
                                             "moved_at": today(), "session": session})
                         have.add((e.get("why"), e.get("removed")))
                         carried.append(src)
@@ -648,7 +725,7 @@ def carry_reasons(root, dest, session, only_from=None, region=None):
             end = pos + text.count("\n")
             if region is not None and not all(n in region for n in range(pos, end + 1)):
                 continue  # this code was not added by the current change
-            append(root, dest, {**e, "lines": [pos, end], "ctx": context_of(lines, pos, end), "moved_from": src,
+            append(root, dest, {**e, "id": entry_id(e), "lines": [pos, end], "ctx": context_of(lines, pos, end), "moved_from": src,
                                 "moved_at": today(), "session": session})
             append(root, src, {"op": "moved", "to": dest, "text": text, "why": e.get("why"),
                                "source": e.get("source"), "at": today(), "session": session})
@@ -662,9 +739,9 @@ def carry_file(root, old, new, session):
     have = {(e.get("why"), e.get("text")) for e in load(root, new)}
     moved = 0
     for e in load(root, old):
-        if e.get("op") == "moved" or (e.get("why"), e.get("text")) in have:
+        if e.get("op") in HISTORY_OPS or (e.get("why"), e.get("text")) in have:
             continue
-        append(root, new, {**e, "moved_from": old, "moved_at": today(), "session": session})
+        append(root, new, {**e, "id": entry_id(e), "moved_from": old, "moved_at": today(), "session": session})
         moved += 1
     if moved:
         append(root, old, {"op": "moved", "to": new, "why": f"file renamed to {new}", "at": today(),
@@ -695,8 +772,197 @@ def keep(rel):
 
 
 def head_blob(root, rel):
-    code, out = git(root, "rev-parse", "-q", "--verify", f"HEAD:{rel}")
+    return blob_at(root, "HEAD", rel)
+
+
+def blob_at(root, rev, rel):
+    code, out = git(root, "rev-parse", "-q", "--verify", f"{rev}:{rel}")
     return out.strip() if code == 0 else None
+
+
+def head_sha(root):
+    code, out = git(root, "rev-parse", "-q", "--verify", "HEAD")
+    return out.strip() if code == 0 else None
+
+
+def show_at(root, rev, rel):
+    """A file's text at a revision, or None."""
+    code, out = git(root, "show", f"{rev}:{rel}")
+    return out if code == 0 else None
+
+
+def changed_files(root, a, b):
+    code, out = git(root, "diff", "--name-only", "--no-renames", "-z", a, b)
+    return {n for n in out.split("\0") if n} if code == 0 else set()
+
+
+def seen_path(root):
+    return os.path.join(pending_dir(root), "seen.json")
+
+
+# ---------- git history ----------
+# Git moves code too: commits, reverts, merges and renames made outside a hooked session. why
+# remembers the last HEAD it saw and, when HEAD moved without it, reads the commits in between.
+
+MAX_SYNC = 200
+
+
+def commit_info(root, c):
+    code, out = git(root, "log", "-1", "--format=%an%x00%aI%x00%s%x00%B", c)
+    parts = out.split("\0") if code == 0 else []
+    return (parts + ["", "", "", ""])[:4] if len(parts) >= 3 else ("?", "", "", "")
+
+
+def restore_reverted(root, c):
+    """A revert commit also reverts the lines it had appended to .why, erasing the tried approach.
+    Put those reasons back, marked with the revert, and record the revert itself."""
+    author, date, subject, body = commit_info(root, c)
+    m = re.search(r"This reverts commit ([0-9a-f]{7,40})", body)
+    if not m:
+        return None
+    done = []
+    for f in sorted(changed_files(root, c + "^", c)):
+        if not (f.startswith(".why/") and f.endswith(".jsonl")):
+            continue
+        rel = f[len(".why/"):-len(".jsonl")]
+        after = {json.dumps(e, sort_keys=True) for e in parse_jsonl(show_at(root, c, f))}
+        have = {entry_id(e) for e in load(root, rel)}
+        for e in parse_jsonl(show_at(root, c + "^", f)):
+            if json.dumps(e, sort_keys=True) not in after and entry_id(e) not in have:
+                append(root, rel, {**e, "id": entry_id(e), "reverted_in": c[:9]})
+        append(root, rel, {"op": "reverted", "commit": c[:9], "reverted": m.group(1)[:9], "source": "commit",
+                           "by": author, "at": date, "why": subject[:MAX_REASON_CHARS]})
+        done.append(rel)
+    return done
+
+
+SETUP_FILES = {".gitattributes", ".claude/settings.json"}
+
+
+def record_commit(root, c):
+    """Entries for a commit that changed code without reasons (made by a person or another tool): its
+    message, attached to the lines it changed, so history has no silent holes. Lines some recorded
+    reason already covers are skipped, and so are renames (their reasons are carried, see relink)."""
+    author, date, subject, _ = commit_info(root, c)
+    code, out = git(root, "diff", "-M", "--name-status", "-z", c + "^", c)
+    toks = out.split("\0") if code == 0 else []
+    files, renamed, i = [], set(), 0
+    while i < len(toks) - 1:
+        status = toks[i]
+        if status.startswith(("R", "C")) and i + 2 < len(toks):
+            renamed.update(toks[i + 1:i + 3])
+            i += 3
+        else:
+            files.append(toks[i + 1])
+            i += 2
+    stamp = {"source": "commit", "commit": c[:9], "by": author, "at": date, "why": subject[:MAX_REASON_CHARS],
+             "session": ""}
+    recorded = []
+    for rel in sorted(files):
+        if not keep(rel) or rel in renamed or rel in SETUP_FILES:
+            continue
+        before, after = show_at(root, c + "^", rel), show_at(root, c, rel)
+        if before is None or "\0" in (before or "") + (after or ""):
+            continue  # a new file: its commit message is all git knows, and git shows it
+        if after is None:
+            entries = [{"op": "commit-file", "change": "deleted"}]
+        else:
+            entries, _ = edit_entries(rel, after.split("\n"), before, before, after)
+            stored = load(root, rel) + parse_jsonl(show_at(root, c, f".why/{rel}.jsonl"))
+            covered = {l.strip() for x in stored for l in (x.get("text") or x.get("removed") or "").split("\n")}
+            entries = [x for x in entries
+                       if not all(l.strip() in covered for l in (x.get("text") or x.get("removed") or "").split("\n"))]
+            if len(entries) > MAX_RUNS:
+                entries = [{"op": "commit-file", "change": "rewrote"}]
+            gone = [entry_id(e) for _, e in invalidated(root, rel, before.split("\n"), after.split("\n"))]
+            if gone and entries:
+                entries[0]["supersedes"] = gone
+        for x in entries:
+            x.pop("file", None)
+            append(root, rel, {**x, **stamp})
+        if entries:
+            recorded.append(rel)
+    return recorded
+
+
+def sync_commits(root, old, new):
+    """Read the commits between the HEAD why last saw and now. Returns the files that got entries."""
+    if not old or not new or old == new or git(root, "merge-base", "--is-ancestor", old, new)[0] != 0:
+        return []
+    code, out = git(root, "rev-list", "--reverse", "--no-merges", "-n", str(MAX_SYNC), f"{old}..{new}")
+    touched = []
+    for c in out.split() if code == 0 else []:
+        r = restore_reverted(root, c)
+        touched += r if r is not None else record_commit(root, c)
+    return touched
+
+
+def restore_reverted_range(root, a, b):
+    """Handle the revert commits in a..b; returns their subjects."""
+    code, out = git(root, "rev-list", "--reverse", f"{a}..{b}")
+    return [commit_info(root, c)[2] for c in (out.split() if code == 0 else []) if restore_reverted(root, c) is not None]
+
+
+def set_seen(root, head):
+    if head:
+        save_json(seen_path(root), {**(load_json(seen_path(root)) or {}), "head": head})
+
+
+def renames(root):
+    """{old path: current path} from git's rename history."""
+    code, out = git(root, "log", "-M", "--diff-filter=R", "--name-status", "--format=", "-n", "1000", "HEAD")
+    step = {}
+    for line in out.splitlines() if code == 0 else []:
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0].startswith("R"):
+            step.setdefault(parts[1], parts[2])  # newest first: keep the latest rename of a path
+    out = {}
+    for old in step:
+        cur, hops = step[old], 0
+        while cur in step and not os.path.exists(os.path.join(root, cur)) and hops < 50:
+            cur, hops = step[cur], hops + 1
+        out[old] = cur
+    return out
+
+
+def relink(root):
+    """Reasons whose file was renamed by git (`git mv`, an IDE, a merge from a branch that renamed it)
+    follow it to the new path. Checked once per HEAD."""
+    seen = load_json(seen_path(root)) or {}
+    head = head_sha(root)
+    if not head or seen.get("relinked") == head or not os.path.isdir(os.path.join(root, ".why")):
+        return []
+    orphans = [rel for rel in all_why_files(root) if not os.path.exists(os.path.join(root, rel))]
+    moved = []
+    if orphans:
+        where = renames(root)
+        for rel in orphans:
+            dest = where.get(rel)
+            if dest and os.path.isfile(os.path.join(root, dest)) and carry_file(root, rel, dest, ""):
+                moved.append((rel, dest))
+    save_json(seen_path(root), {**(load_json(seen_path(root)) or {}), "relinked": head})
+    return moved
+
+
+def git_ops(command):
+    """The git subcommands a shell command runs, e.g. {'commit'} for `sed -i ... && git commit -am x`."""
+    try:
+        toks = shlex.split(command)
+    except ValueError:
+        toks = command.split()
+    ops = set()
+    for i, t in enumerate(toks):
+        if os.path.basename(t) == "git":
+            j = i + 1
+            while j < len(toks) and toks[j].startswith("-"):
+                j += 2 if toks[j] in ("-C", "-c") else 1
+            if j < len(toks):
+                ops.add(toks[j])
+    return ops
+
+
+# git rearranging existing code: nobody wrote it in this command, so no reason is asked
+GIT_MOVES = {"checkout", "switch", "reset", "stash", "pull", "merge", "rebase", "cherry-pick", "am", "restore"}
 
 
 def blob_of(root, rel):
@@ -728,7 +994,7 @@ def snapshot(root):
 def load_state(root, inp):
     st = load_json(state_path(root)) or {}
     if st.get("session") != inp.get("session_id", ""):  # SessionStart didn't run for this session
-        st = {"session": inp.get("session_id", ""), "files": snapshot(root)}
+        st = {"session": inp.get("session_id", ""), "files": snapshot(root), "head": head_sha(root)}
     if inp.get("transcript_path"):
         st["transcript"] = inp["transcript_path"]
     return st
@@ -747,7 +1013,11 @@ def hook_start(inp):
         return
     if os.path.isdir(os.path.join(root, ".why")):
         install_git_hook(root)  # a fresh clone has the committed Claude hooks but no git hook yet
-    save_json(state_path(root), {"session": inp.get("session_id", ""),
+    head = head_sha(root)
+    synced = sorted(set(sync_commits(root, (load_json(seen_path(root)) or {}).get("head"), head)))
+    set_seen(root, head)
+    relink(root)
+    save_json(state_path(root), {"session": inp.get("session_id", ""), "head": head,
                                  "transcript": inp.get("transcript_path"), "files": snapshot(root)})
     c = short_cmd()
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
@@ -756,7 +1026,10 @@ def hook_start(inp):
         f"shown to you automatically in <why> blocks, and `{c} show <file>` prints them; `{c} log <file>` shows "
         f"their history and `{c} deleted <text>` explains removed code. Don't read "
         ".why/*.jsonl: it is raw history and includes outdated reasons. When a hook asks for a reason, run "
-        f"`{c} add ...` directly.")}}))
+        f"`{c} add ...` directly."
+        + (f" Commits made outside agent sessions changed {', '.join(synced[:5])}"
+           f"{' and more' if len(synced) > 5 else ''}; their commit messages are recorded as unverified reasons."
+           if synced else ""))}}))
 
 
 def blob_text(root, blob):
@@ -856,9 +1129,35 @@ def hook_bash(inp):
     st = load_state(root, inp)
     base = st.get("files", {})
     now = snapshot(root)
-    entries, desc, regions = [], [], {}
-    for rel in sorted(set(base) | set(now)):
-        old = base[rel] if rel in base else head_blob(root, rel)
+    old_head, new_head = st.get("head"), head_sha(root)
+    ops = git_ops(cmd)
+    head_moved = "head" in st and old_head != new_head
+    session = inp.get("session_id", "")
+    if head_moved and not ops:  # HEAD moved, but not by this command: someone committed meanwhile
+        parts += [f"why: recorded commit messages for code committed outside this session: {', '.join(r)}"
+                  for r in [sync_commits(root, old_head, new_head)] if r]
+    if ops & GIT_MOVES:  # checkout, stash, pull...: git rearranged code that someone already wrote
+        if ops & {"pull", "merge"} and head_moved:
+            sync_commits(root, old_head, new_head)
+        if not ops & {"stash"}:
+            for rel in set(base) - set(now):
+                drop_pending_for(root, rel)  # uncommitted changes were discarded: nothing left to explain
+        moved = relink(root)
+        parts += [f"why: {a} was renamed to {b} in git; its reasons moved with it." for a, b in moved]
+        st.update({"files": now, "head": new_head})
+        save_json(state_path(root), st)
+        set_seen(root, new_head)
+        if parts:
+            emit("\n\n".join(parts))
+        return
+    ref = old_head if head_moved and ops and old_head else "HEAD"  # this command committed: compare with before
+    rels = set(base) | set(now)
+    if ref != "HEAD" and new_head:
+        rels |= {r for r in changed_files(root, ref, new_head) if keep(r)}
+    reverted = restore_reverted_range(root, ref, new_head) if "revert" in ops and ref != "HEAD" else []
+    entries, desc, regions, gone_by = [], [], {}, {}
+    for rel in sorted(rels):
+        old = base[rel] if rel in base else blob_at(root, ref, rel)
         new = now[rel] if rel in now else head_blob(root, rel)
         if old == new:
             continue
@@ -869,7 +1168,7 @@ def hook_bash(inp):
                 desc.append(f"created {rel}")
         elif new is None:
             drop_pending_for(root, rel)
-            if head_blob(root, rel) is None and not load(root, rel):
+            if blob_at(root, ref, rel) is None and not load(root, rel):
                 continue  # never committed nor explained: scratch output, nothing to record
             entries.append({"op": "delete-file", "file": rel})
             desc.append(f"deleted {rel}")
@@ -880,11 +1179,14 @@ def hook_bash(inp):
             regions[rel] = {n for x in e if x["op"] == "update" for n in range(x["lines"][0], x["lines"][1] + 1)}
             if len(e) > MAX_RUNS:
                 e, d = [{"op": "rewrite", "file": rel, "lines": [1, len(lines)]}], ["rewrote it"]
+            gone_by[rel] = invalidated(root, rel, before.split("\n"), lines)
             entries += e
             desc.append(f"{rel} ({', '.join(d)})")
-    st["files"] = now
+    st.update({"files": now, "head": new_head})
     save_json(state_path(root), st)
-    session = inp.get("session_id", "")
+    set_seen(root, new_head)
+    if reverted:
+        desc.insert(0, f"reverted {reverted[0]}")
     created = [e["file"] for e in entries if e["op"] == "create"]
     gone = [e["file"] for e in entries if e["op"] == "delete-file"]
     notes = []
@@ -901,11 +1203,14 @@ def hook_bash(inp):
         if note:
             notes.append(note.strip())
     parts += notes
+    warn = "".join(supersede(entries, rel, gone) for rel, gone in gone_by.items())
     if entries:
         pid = new_pending(root, entries, inp, "shell: " + "; ".join(desc))
         big = any(e["op"] in ("create", "rewrite") for e in entries)
-        parts.append(ask(f"ran a shell command that changed code: {'; '.join(desc)}", pid, entries[0]["file"],
-                         decisions=big, first=first_prompt(root, inp)))
+        what = (f"reverted {reverted[0]}: record why that approach was abandoned" if reverted
+                else f"ran a shell command that changed code: {'; '.join(desc)}")
+        parts.append(ask(what, pid, entries[0]["file"], decisions=big and not reverted,
+                         first=first_prompt(root, inp)) + warn)
     if parts:
         emit("\n\n".join(parts))
 
@@ -913,17 +1218,21 @@ def hook_bash(inp):
 STOP_BLOCKS = 2
 
 
-def hook_stop(inp):
+def hook_stop(inp, agent=None):
     """Before the agent finishes: block (at most STOP_BLOCKS times per prompt, so it can never loop)
-    while this session has changes without a recorded reason."""
+    while this session has changes without a recorded reason. With `agent` (SubagentStop), only that
+    subagent's changes count: the subagent that made them explains them, not its parent."""
     root = repo_root(inp.get("cwd") or os.getcwd())
     if not root:
         return
-    mine = [(pid, rec) for pid, _, rec in pending_records(root) if rec.get("session") == inp.get("session_id")]
-    if not mine:
-        return
+    mine = [(pid, rec) for pid, _, rec in pending_records(root) if rec.get("session") == inp.get("session_id")
+            and (agent is None or rec.get("agent") == agent)]
     st = load_state(root, inp)
-    turn = inp.get("prompt_id") or inp.get("session_id", "")
+    if not mine:
+        if agent is None:
+            ask_decision(root, st, inp)
+        return
+    turn = (inp.get("prompt_id") or inp.get("session_id", "")) + (f":{agent}" if agent else "")
     blocks = st.get("stop_blocks", {}) if st.get("stop_turn") == turn else {}
     if blocks.get("n", 0) >= STOP_BLOCKS:
         return
@@ -945,6 +1254,26 @@ def hook_stop(inp):
         f"Run this command now with the Bash tool (don't just print it), before finishing, "
         f"for the next agent who touches this code:\n"
         f"{short_cmd()} add {cmd}{decisions}\n{RULES}")}))
+
+
+def ask_decision(root, st, inp):
+    """A session that changed nothing but ended by quoting a recorded `user` reason (stopping on a
+    conflict, advising against a change) made a decision the next agent should know. Ask once."""
+    quotes = st.get("shown_quotes") or []
+    last = inp.get("last_assistant_message") or ""
+    if st.get("changed") or st.get("decision_asked") or not quotes or not last:
+        return
+    hit = next((q for q in quotes if quoted_in(norm(q), searchable(last))), None)
+    if not hit:
+        return
+    st["decision_asked"] = True
+    save_json(state_path(root), st)
+    print(json.dumps({"decision": "block", "reason": (
+        f'why: you ended by citing the recorded user reason "{hit}" without changing code. Record this for the '
+        f"next agent, even if the question is still open (then say what is open): what was asked, what you "
+        f"advised, what is open, on the line it is about:\n"
+        f'{short_cmd()} add <file>::"<code on that line>" "decision: <what was asked; what you advised; what is open>"\n'
+        "Only skip this if you merely explained the code and nobody asked to change it.")}))
 
 
 # ---------- commands ----------
@@ -1048,14 +1377,33 @@ def authored(inp):
     return str(inp) if inp is not None else ""
 
 
+MACHINE_TEXT = ("<task-notification>", "<local-command-stdout>", "<local-command-stderr>", "<bash-input>",
+                "<bash-stdout>", "<bash-stderr>")  # user-role blocks written by Claude Code, not the user
+
+
 def transcript_sources(path):
     """The user's words and the tool results of a Claude Code transcript. Text injected by hooks,
     the output of `why` and of anything reading .why/ are excluded, so recorded reasons can't be
     quoted back as sources. Each tool result keeps its tool call and what the agent had written
-    so far, so words the agent wrote itself (echo, a file it wrote then read) are not evidence."""
+    so far, so words the agent wrote itself (echo, a file it wrote then read) are not evidence.
+    Subagents' transcripts (<session>/subagents/*.jsonl) add tool results, never user words: their
+    user-role messages are the parent agent's prompts."""
     if not path:
         return None
-    user, tools, calls, wrote = [], [], {}, []
+    out = {"user": [], "tools": [], "wrote": []}
+    if not read_transcript(path, out, subagent=False):
+        return None
+    sub = os.path.join(os.path.dirname(path), os.path.basename(path)[:-len(".jsonl")], "subagents")
+    if path.endswith(".jsonl") and os.path.isdir(sub):
+        for n in sorted(os.listdir(sub)):
+            if n.endswith(".jsonl"):
+                read_transcript(os.path.join(sub, n), out, subagent=True)
+    return {**out, "user": "\n".join(out["user"])}
+
+
+def read_transcript(path, out, subagent):
+    calls, wrote = {}, []
+    out["wrote"].append(wrote)
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -1075,19 +1423,22 @@ def transcript_sources(path):
                 if m.get("role") != "user" or d.get("isMeta"):
                     continue
                 for b in ([{"type": "text", "text": c}] if isinstance(c, str) else c or []):
-                    if b.get("type") == "text" and not injected(b.get("text", "")):
-                        user.append(b["text"])
+                    text = b.get("text", "") if b.get("type") == "text" else ""
+                    if text:
+                        if not (subagent or d.get("isSidechain") or injected(text)
+                                or text.lstrip().startswith(MACHINE_TEXT)):
+                            out["user"].append(text)
                     elif b.get("type") == "tool_result":
                         name, inp, about_why = calls.get(b.get("tool_use_id"), ("", {}, False))
                         if about_why:
                             continue
-                        out = WHY_RECORD.sub("", WHY_BLOCK.sub("", block_text(b.get("content"))))
+                        res = WHY_RECORD.sub("", WHY_BLOCK.sub("", block_text(b.get("content"))))
                         cmd = inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
-                        tools.append({"tool": name, "cmd": " ".join(str(cmd).split())[:120],
-                                      "text": searchable(out), "wrote": len(wrote)})
+                        out["tools"].append({"tool": name, "cmd": " ".join(str(cmd).split())[:120],
+                                             "text": searchable(res), "wrote": (wrote, len(wrote))})
     except OSError:
-        return None
-    return {"user": "\n".join(user), "tools": tools, "wrote": wrote}
+        return False
+    return True
 
 
 def user_quote_problem(quote, user_text):
@@ -1121,7 +1472,8 @@ def evidence_for(quote, sources):
         if not quoted_in(q, t["text"]):
             continue
         seen = True
-        if not any(quoted_in(q, w) for w in sources["wrote"][:t["wrote"]]):
+        wrote, k = t["wrote"]
+        if not any(quoted_in(q, w) for w in wrote[:k]):
             return {"tool": t["tool"], "cmd": t["cmd"]}, None
     if seen:
         return None, ("appears only in output of text you wrote yourself (echo, a file you wrote); "
@@ -1206,14 +1558,19 @@ def about_code(quote, code, user_raw, df=None, total=0):
 def as_goal(entry):
     """A user quote that doesn't describe these lines: record a choice made for that user goal."""
     if entry.get("source") == "user":
-        entry = {**entry, "source": "choice", "goal": entry.pop("quote")}
+        entry = dict(entry)
+        entry.update({"source": "choice", "goal": entry.pop("quote")})
         entry["why"] = re.sub(r"^choice\s*:\s*", "", entry["why"], flags=re.I)
     return entry
 
 
-def parse_reason(raw, sources, human):
-    """Split a reason into (why, source, quote), checking quoted sources against the session."""
+def parse_reason(raw, sources, human, root=None):
+    """Split a reason into (why, source, quote), checking quoted sources against the session.
+    A user quote not in this session may cite a user requirement recorded in an earlier one."""
     r = raw.strip()
+    m = DECISION.match(r)
+    if m:  # a decision taken without (or before) changing code: what was asked, advised, left open
+        return {**parse_reason(m.group(1), sources, human, root), "decision": True}
     if human:
         return {"why": check_reason(r), "source": "human"}
     m = SOURCE.match(r)
@@ -1222,14 +1579,22 @@ def parse_reason(raw, sources, human):
         check_reason(f"{quote} {rest}")
         if len(quote) < MIN_QUOTE:
             sys.exit(f'why: quote "{quote}" is too short to check; quote a few words.')
+        out = {"why": rest or quote, "source": kind, "quote": quote}
+        if kind == "user":
+            problem = user_quote_problem(quote, sources["user"]) if sources else "can't be checked (no session transcript)"
+            prior = cited(quote, root) if problem else None
+            if prior:
+                return {**out, "via": entry_id(prior), "via_at": prior.get("at", "")}
+            if problem:
+                sys.exit(f'why: "{quote}" {problem}, nor in a user reason recorded earlier (`why log`). Quote the '
+                         f"exact words, or record it as choice: <reason>.")
+            return out
         if sources is None:
-            sys.exit(f"why: can't check the {kind} quote (no session transcript); record it as choice: <reason>.")
-        evidence, problem = (None, user_quote_problem(quote, sources["user"])) if kind == "user" \
-            else evidence_for(quote, sources)
+            sys.exit(f"why: can't check the found quote (no session transcript); record it as choice: <reason>.")
+        evidence, problem = evidence_for(quote, sources)
         if problem:
             sys.exit(f'why: "{quote}" {problem}. Quote the exact words, or record it as choice: <reason>.')
-        out = {"why": rest or quote, "source": kind, "quote": quote}
-        return {**out, "evidence": evidence} if evidence else out
+        return {**out, "evidence": evidence}
     m = CHOICE.match(r)
     if m:
         return {"why": check_reason(m.group(1)), "source": "choice"}
@@ -1238,8 +1603,23 @@ def parse_reason(raw, sources, human):
     return {"why": check_reason(r), "source": "choice"}
 
 
+DECISION = re.compile(r"^decision\s*:\s*(.*)$", re.S | re.I)
+
+
+def cited(quote, root):
+    """The recorded reason whose verified user words contain `quote` (same meaning rules as a quote
+    from this session), so a later session can rely on a requirement the user stated earlier."""
+    for rel in all_why_files(root) if root else []:
+        for e in load(root, rel):
+            said = e.get("quote") if e.get("source") == "user" else e.get("goal")
+            if said and not user_quote_problem(quote, said):
+                return e
+    return None
+
+
 def today():
-    return datetime.date.today().isoformat()
+    """Local time to the second: several commits a day, and union merges don't keep the order."""
+    return datetime.datetime.now().isoformat(timespec="seconds")
 
 
 def find_pending(pid):
@@ -1295,10 +1675,9 @@ def cmd_add(pairs):
     stamp = {"at": today(), "by": (git(".", "config", "user.name")[1].strip() or "human") if human else agent_name()}
     targets = [pairs[i] for i in range(0, len(pairs), 2)]
     pendings = {t: find_pending(t) for t in targets if re.fullmatch(r"[0-9a-f]{6}", t)}
-    transcript = next((load_json(p).get("transcript") for _, p in pendings.values() if p), None)
-    if not transcript:
-        root = repo_root(os.getcwd())
-        transcript = (load_json(state_path(root)) or {}).get("transcript") if root else None
+    here = repo_root(os.getcwd())
+    state = (load_json(state_path(here)) or {}) if here else {}
+    transcript = next((load_json(p).get("transcript") for _, p in pendings.values() if p), None) or state.get("transcript")
     sources = None if human else transcript_sources(transcript)
     user_raw = sources["user"] if sources else ""
     counts = {}
@@ -1316,7 +1695,8 @@ def cmd_add(pairs):
         return entry
     writes, done = [], []  # resolve and validate everything first; write nothing if any target fails
     for target, raw in zip(targets, pairs[1::2]):
-        reason = parse_reason(raw, sources, human)
+        reason = parse_reason(raw, sources, human, here)
+        decision = reason.pop("decision", False)
         if target in pendings:
             root, p = pendings[target]
             if not p:
@@ -1325,7 +1705,8 @@ def cmd_add(pairs):
             for e in rec.get("entries", []):
                 e = dict(e)
                 rel = e.pop("file")
-                entry = settle({**e, **stamp, **reason, "session": rec.get("session", "")})
+                by = {"by": f"subagent:{rec['agent_type'] or 'unknown'}"} if rec.get("agent") and not human else {}
+                entry = settle({**e, **stamp, **by, **reason, "session": rec.get("session", "")})
                 writes.append((root, rel, entry))
             kinds = sorted({w[2]["source"] + (" for user goal" if w[2].get("goal") else "") for w in writes[-len(rec.get("entries", [])):]} or {reason["source"]})
             done.append((p, f"why: recorded {target} ({', '.join(kinds)})"))
@@ -1335,7 +1716,9 @@ def cmd_add(pairs):
         if not t:
             sys.exit(f"why: {path} is not a tracked file in a git repo")
         root, rel = t
-        entry = {"op": "note", **stamp, **reason}
+        entry = {"op": "decision" if decision else "note", **stamp, **reason}
+        if not human and state.get("session"):
+            entry["session"] = state["session"]
         label = rel
         if spec:
             lines, a, b = resolve_lines(root, rel, spec)
@@ -1352,7 +1735,7 @@ def cmd_add(pairs):
         print(msg)
 
 
-def cmd_show(path, rng=None):
+def cmd_show(path, rng=None, at=None):
     t = tracked(path)
     if not t:
         sys.exit(f"why: {path} is not a tracked file in a git repo")
@@ -1361,8 +1744,16 @@ def cmd_show(path, rng=None):
     if rng:
         x, _, y = rng.partition("-")
         a, b = int(x), int(y or x)
-    items, omitted = reasons(root, rel, [(a, b)] if a is not None else None)
-    print(render(rel, items, omitted) if items else f"why: no recorded reasons for {rel}")
+    entries = lines = None
+    if at:  # reasons as they were at a revision: both files read from git
+        code = show_at(root, at, rel)
+        if code is None:
+            sys.exit(f"why: {rel} does not exist at {at}")
+        entries, lines = parse_jsonl(show_at(root, at, f".why/{rel}.jsonl")), code.split("\n")
+    else:
+        relink(root)
+    items, omitted = reasons(root, rel, [(a, b)] if a is not None else None, entries, lines)
+    print(render(rel, items, omitted) if items else f"why: no recorded reasons for {rel}{' at ' + at if at else ''}")
 
 
 def entry_status(e, lines):
@@ -1370,6 +1761,10 @@ def entry_status(e, lines):
     op = e.get("op")
     if op == "moved":
         return "moved", f"to {e.get('to')}"
+    if op == "reverted":
+        return "reverted", f"{e.get('reverted', '?')} in {e.get('commit', '?')}"
+    if op == "commit-file":
+        return "commit", f"file {e.get('change', 'changed')}"
     if op in FILE_OPS and "text" not in e:
         return "file", ""
     if lines is None:
@@ -1390,12 +1785,17 @@ def first_line(text, width=70):
     return line if len(line) <= width else line[:width - 3] + "..."
 
 
+def when(e):
+    return (e.get("at") or "?")[:16].replace("T", " ")
+
+
 def cmd_log(target):
     path, _, spec = target.partition(":")
     t = tracked(path)
     if not t:
         sys.exit(f"why: {path} is not a tracked file in a git repo")
     root, rel = t
+    relink(root)
     lines = read_lines(os.path.join(root, rel))
     window = None
     if spec:
@@ -1405,10 +1805,15 @@ def cmd_log(target):
         else:
             _, a, b = resolve_lines(root, rel, spec)
             window = (a, b)
+    entries = sorted(load(root, rel), key=lambda e: e.get("at") or "")  # union merges don't keep time order
+    later = {}  # id -> the entry that superseded it
+    for e in entries:
+        for old in e.get("supersedes", []):
+            later[old] = e
     rows, counts = [], {}
-    for e in load(root, rel):
+    for e in entries:
         status, where = entry_status(e, lines)
-        if window and status not in ("file",):
+        if window and status not in ("file", "reverted", "commit"):
             orig = e.get("lines") or [0, 0]
             m = re.match(r"L(\d+)(?:-(\d+))?", where or "")
             cur = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else None
@@ -1416,8 +1821,8 @@ def cmd_log(target):
             if not (hit(orig) or hit(cur)):
                 continue
         counts[status] = counts.get(status, 0) + 1
-        src = source_label(e)
-        head = f"{e.get('at', '?')} {(e.get('session') or '')[:6]:6} {status.upper() if status == 'outdated' else status}"
+        src = source_label(e).replace("decision, ", "", 1)
+        head = f"{when(e)} #{entry_id(e)} {(e.get('session') or '')[:6]:6} {status.upper() if status == 'outdated' else status}"
         head += f" {where}" if where else ""
         head += f" by {clean(e['by'])}" if e.get("by") else ""
         detail = []
@@ -1425,6 +1830,14 @@ def cmd_log(target):
             detail.append(f"moved from {clean(e['moved_from'])}")
         if isinstance(e.get("evidence"), dict):
             detail.append(f"evidence: {clean(e['evidence'].get('tool', ''))} {clean(e['evidence'].get('cmd', ''))}")
+        if e.get("via"):
+            detail.append(f"cites the user requirement recorded in #{clean(e['via'])}")
+        for old in e.get("supersedes", []):
+            detail.append(f"supersedes #{clean(old)}")
+        if entry_id(e) in later:
+            detail.append(f"superseded by #{entry_id(later[entry_id(e)])}: {clean(later[entry_id(e)].get('why', ''))[:80]}")
+        if e.get("reverted_in"):
+            detail.append(f"reverted in {clean(e['reverted_in'])}")
         if status == "outdated" and e.get("text"):
             detail.append(f"was: {first_line(e['text'])}")
         if e.get("op") == "delete":
@@ -1440,6 +1853,7 @@ def cmd_log(target):
 
 
 def cmd_deleted(query, d="."):
+    """Removed code, removed files and reverted approaches across the repo, with their reasons."""
     root = repo_root(os.path.abspath(d))
     if not root:
         sys.exit("why: not inside a git repository")
@@ -1447,18 +1861,129 @@ def cmd_deleted(query, d="."):
     rows = []
     for rel in sorted(all_why_files(root)):
         for e in load(root, rel):
-            if e.get("op") not in ("delete", "delete-file"):
+            if e.get("op") not in ("delete", "delete-file", "reverted") and not e.get("reverted_in"):
                 continue
-            hay = " ".join(str(e.get(k, "")) for k in ("removed", "why", "quote", "goal")) + " " + rel
+            hay = " ".join(str(e.get(k, "")) for k in ("removed", "text", "why", "quote", "goal")) + " " + rel
             if q and q not in hay.lower():
                 continue
-            what = f"{rel} lines {e['lines'][0]}-{e['lines'][1]}" if e.get("op") == "delete" else f"{rel} (whole file)"
+            if e.get("op") == "reverted":
+                what = f"{rel}: commit {e.get('reverted', '?')} reverted in {e.get('commit', '?')}"
+            elif e.get("reverted_in"):
+                what = f"{rel} (reverted in {e['reverted_in']})"
+            else:
+                what = f"{rel} lines {e['lines'][0]}-{e['lines'][1]}" if e.get("op") == "delete" else f"{rel} (whole file)"
             src = source_label(e)
-            row = f"{e.get('at', '?')} {what}{' ' + src if src else ''}: {clean(e.get('why', ''))}"
-            if e.get("removed"):
-                row += f"\n      removed: {first_line(e['removed'])}"
+            row = f"{when(e)} {what}{' ' + src if src else ''}: {clean(e.get('why', ''))}"
+            if e.get("removed") or (e.get("reverted_in") and e.get("text")):
+                row += f"\n      {'removed' if e.get('removed') else 'code'}: {first_line(e.get('removed') or e['text'])}"
             rows.append(row)
     print("\n".join(rows) if rows else f"why: no deleted code{' matching ' + repr(query) if query else ''}")
+
+
+def blame_lines(root, path, rev=None):
+    """git blame of a file: one (commit, author, date, subject) per line; uncommitted lines get commit None."""
+    args = ["blame", "--line-porcelain"] + ([rev] if rev else []) + ["--", path]
+    code, out = git(root, *args)
+    rows, cur, info = [], None, {}
+    for line in out.splitlines() if code == 0 else []:
+        if re.match(r"^[0-9a-f]{40} ", line):
+            cur = line[:40]
+            info.setdefault(cur, {})
+        elif line.startswith("\t"):
+            i = info[cur]
+            rows.append((None if set(cur) == {"0"} else cur[:9], i.get("author", ""), i.get("author-time", ""),
+                         i.get("summary", "")))
+        elif cur and " " in line:
+            k, v = line.split(" ", 1)
+            if k in ("author", "author-time", "summary"):
+                info[cur][k] = v
+    return rows
+
+
+def cmd_blame(target):
+    """Each line's last commit next to the reasons that cover it, and the commit each reason came in."""
+    path, _, spec = target.partition(":")
+    t = tracked(path)
+    if not t:
+        sys.exit(f"why: {path} is not a tracked file in a git repo")
+    root, rel = t
+    relink(root)
+    lines = read_lines(os.path.join(root, rel)) or []
+    code_blame = blame_lines(root, rel)
+    reason_commit = [c for c, *_ in blame_lines(root, f".why/{rel}.jsonl")] if os.path.exists(why_path(root, rel)) else []
+    raw = open(why_path(root, rel), encoding="utf-8").read().split("\n") if reason_commit else []
+    covering = {}  # line -> [(reason commit, entry)]
+    for i, line in enumerate(raw):
+        try:
+            e = json.loads(line) if line.strip() else None
+        except ValueError:
+            e = None
+        if not e:
+            continue
+        status, where = entry_status(e, lines)
+        m = re.match(r"L(\d+)(?:-(\d+))?", where or "")
+        if status in ("current", "deleted code") and m:
+            for n in range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1):
+                covering.setdefault(n, []).append((reason_commit[i] if i < len(reason_commit) else None, e))
+    a, b = 1, len(lines)
+    if spec:
+        x, _, y = spec.partition("-")
+        a, b = int(x), int(y or x)
+    shown = False
+    for n in range(a, min(b, len(lines)) + 1):
+        if not spec and n not in covering:
+            continue
+        c, author, t_, subject = code_blame[n - 1] if n - 1 < len(code_blame) else (None, "", "", "")
+        date = datetime.datetime.fromtimestamp(int(t_)).date().isoformat() if t_.isdigit() else ""
+        print(f"L{n:<4} {c or 'uncommitted':9} {clean(author)[:14]:14} {date:10} {clean(subject)[:40]:40} | {clean(lines[n - 1].strip())[:60]}")
+        for rc, e in covering.get(n, []):
+            src = source_label(e)
+            print(f"        reason #{entry_id(e)} ({'in ' + rc if rc else 'not committed'}){' ' + src if src else ''}: {clean(e.get('why', ''))}")
+        shown = True
+    if not shown:
+        print(f"why: no recorded reasons for {rel}{' lines ' + spec if spec else ''}")
+
+
+def cmd_diff(spec):
+    """Reasons added and reasons that stopped applying (outdated, removed) between two revisions;
+    `<rev>` alone compares it with the working tree."""
+    root = repo_root(os.getcwd())
+    if not root:
+        sys.exit("why: not inside a git repository")
+    a, sep, b = spec.partition("..")
+    a, b = a or "HEAD", (b or None) if sep else None
+    for rev in filter(None, (a, b)):
+        if git(root, "rev-parse", "-q", "--verify", rev + "^{commit}")[0] != 0:
+            sys.exit(f"why: unknown revision {rev}")
+    code, out = git(root, "diff", "--name-only", "--no-renames", "-z", a, *([b] if b else []))
+    files = {n for n in out.split("\0") if n} if code == 0 else set()
+    if not b:
+        code, out = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+        files |= {n for n in out.split("\0") if n}
+    rels = sorted({f[len(".why/"):-len(".jsonl")] if f.startswith(".why/") and f.endswith(".jsonl") else f
+                   for f in files if keep(f) or f.startswith(".why/")})
+
+    def at(rev, rel):
+        if rev is None:
+            return load(root, rel), read_lines(os.path.join(root, rel))
+        code_text = show_at(root, rev, rel)
+        return parse_jsonl(show_at(root, rev, f".why/{rel}.jsonl")), (code_text.split("\n") if code_text is not None else None)
+
+    printed = False
+    for rel in rels:
+        (ea, la), (eb, lb) = at(a, rel), at(b, rel)
+        if not ea and not eb:
+            continue
+        before = dict(reasons(root, rel, entries=ea, lines=la or [])[0]) if ea else {}
+        after = dict(reasons(root, rel, entries=eb, lines=lb or [])[0]) if eb else {}
+        added = [after[k] for k in after if k not in before]
+        dropped = [before[k] for k in before if k not in after]
+        if added or dropped:
+            print(f"{rel}:")
+            print("\n".join([f"  + {t}" for t in added] + [f"  - {t}  (no longer applies)" for t in dropped]))
+            printed = True
+    if not printed:
+        print(f"why: no reason changes between {a} and {b or 'the working tree'}")
 
 
 def cmd_pending(d):
@@ -1494,6 +2019,7 @@ def cmd_init(d):
         hooks[event] = [g for g in groups if g.get("hooks")]
     for event, matcher, arg in (("SessionStart", None, "start"),
                                 ("Stop", None, "stop"),
+                                ("SubagentStop", None, "subagentstop"),
                                 ("PostToolUse", "Read", "read"),
                                 ("PostToolUse", "Edit|Write|MultiEdit", "edit"),
                                 ("PostToolUse", "Bash", "bash")):
@@ -1509,6 +2035,8 @@ def cmd_init(d):
     if "Bash(why add:*)" not in allow:
         allow.append("Bash(why add:*)")
     save_json(sp, settings)
+    if not (load_json(seen_path(root)) or {}).get("head"):
+        set_seen(root, head_sha(root))  # history before init is not replayed as commits without reasons
     print(f"why: installed in {root}")
     if not shutil.which("why"):
         print(f"why: `why` is not on PATH, so the hooks will do nothing; link it: ln -s {SCRIPT} ~/.local/bin/why")
@@ -1517,7 +2045,7 @@ def cmd_init(d):
         print(note)
 
 
-OLD_HOOK = re.compile(r"why(\.py)?'? hook (start|stop|read|edit|bash)\b")
+OLD_HOOK = re.compile(r"why(\.py)?'? hook (start|stop|subagentstop|read|edit|bash)\b")
 GIT_HOOK = ("#!/bin/sh\n# why: commit the reasons (.why/) of the files in this commit\n"
             "command -v why >/dev/null 2>&1 && why hook precommit\nexit 0\n")
 
@@ -1572,8 +2100,8 @@ def main(argv):
                 with open(os.environ["WHY_DEBUG"], "a") as f:
                     f.write(f"{argv[2]} {raw}\n")
             inp = json.loads(raw)
-            {"start": hook_start, "stop": hook_stop, "read": hook_read, "edit": hook_edit,
-             "bash": hook_bash}[argv[2]](inp)
+            {"start": hook_start, "stop": hook_stop, "read": hook_read, "edit": hook_edit, "bash": hook_bash,
+             "subagentstop": lambda i: hook_stop(i, agent=i.get("agent_id") or "?")}[argv[2]](inp)
         except Exception as exc:  # a hook must never break the agent
             log = os.path.expanduser("~/.cache/why/errors.log")
             os.makedirs(os.path.dirname(log), exist_ok=True)
@@ -1582,10 +2110,17 @@ def main(argv):
         return
     if cmd == "add":
         cmd_add(argv[2:])
-    elif cmd == "show" and len(argv) in (3, 5):
-        cmd_show(argv[2], argv[4] if len(argv) == 5 and argv[3] == "--lines" else None)
+    elif cmd == "show" and len(argv) >= 3:
+        opts = dict(zip(argv[3::2], argv[4::2]))
+        if len(argv) % 2 == 0 or set(opts) - {"--lines", "--at"}:
+            sys.exit(__doc__)
+        cmd_show(argv[2], opts.get("--lines"), opts.get("--at"))
     elif cmd == "log" and len(argv) == 3:
         cmd_log(argv[2])
+    elif cmd == "blame" and len(argv) == 3:
+        cmd_blame(argv[2])
+    elif cmd == "diff" and len(argv) <= 3:
+        cmd_diff(argv[2] if len(argv) == 3 else "HEAD")
     elif cmd == "deleted":
         cmd_deleted(argv[2] if len(argv) > 2 else "")
     elif cmd == "pending":

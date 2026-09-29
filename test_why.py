@@ -633,7 +633,7 @@ class WhyTest(unittest.TestCase):
         self.assertIn("L5-6 choice (unverified)", run(["show", "app.py"], self.dir).stdout)
         self.assertIn("by agent:unknown", run(["log", "app.py"], self.dir).stdout)
         r = run(["add", "app.py:1", 'user: "keep lookups by id" callers only ever have the id'], self.dir)
-        self.assertIn("can't check the user quote", r.stderr)
+        self.assertIn("can't be checked (no session transcript)", r.stderr)
 
     def test_reason_cannot_break_out_of_the_why_block(self):
         ctx = self.edit("    return 1", "    return 2")
@@ -682,7 +682,7 @@ class WhyTest(unittest.TestCase):
         self.assertNotIn(WHY, text)  # committed: no path from this machine
         s = json.loads(text)
         commands = [h["command"] for gs in s["hooks"].values() for g in gs for h in g["hooks"]]
-        self.assertEqual(sorted(commands), sorted(f"why hook {a} || true" for a in ("start", "stop", "read", "edit", "bash")))
+        self.assertEqual(sorted(commands), sorted(f"why hook {a} || true" for a in ("start", "stop", "subagentstop", "read", "edit", "bash")))
         self.assertEqual(s["permissions"]["allow"], ["Bash(ls:*)", "Bash(why add:*)"])
         r = subprocess.run(["sh", "-c", "why hook stop || true"], cwd=self.dir, input="{}", capture_output=True,
                            text=True, env={"PATH": "/usr/bin:/bin"})
@@ -723,6 +723,208 @@ class WhyTest(unittest.TestCase):
         r = run(["hook", "read"], self.dir, stdin="not json", env={"HOME": self.dir})
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout, "")
+
+    # --- git history, supersede, decisions, subagents ---
+
+    def sh(self, command):
+        return subprocess.run(command, shell=True, cwd=self.dir, capture_output=True, text=True,
+                              env={k: v for k, v in os.environ.items() if k not in AGENT_ENV}).stdout
+
+    def commit_all(self, message):
+        os.makedirs(os.path.join(self.dir, ".why"), exist_ok=True)
+        with open(os.path.join(self.dir, ".why", ".gitignore"), "w") as f:
+            f.write(".pending/\n")  # as `why init` sets up
+        self.sh(f"git add -A && git commit -qm '{message}'")
+        return self.sh("git rev-parse --short HEAD").strip()
+
+    def test_edit_committed_in_the_same_command_is_captured(self):
+        self.start()
+        cmd = "sed -i '' 's/return 1/return 2/' app.py && git commit -qam 'two'"
+        self.sh(cmd)
+        ctx = self.bash(cmd)
+        self.assertIn("app.py (line 6)", ctx)  # clean before and after, but committed in between
+        self.assertIn("shell: app.py (line 6)", self.stop()["reason"])
+
+    def test_stash_round_trip_asks_for_nothing(self):
+        self.write(self.read().replace("    return 1", "    return 2"))
+        self.start()
+        self.sh("git stash -q")
+        self.assertIsNone(self.bash("git stash"))
+        self.sh("git stash pop -q")
+        self.assertIsNone(self.bash("git stash pop"))
+        self.assertEqual(run(["pending"], self.dir).stdout.strip(), "why: nothing pending")
+
+    def test_revert_keeps_the_tried_approach(self):
+        ctx = self.edit("    return 1", "    return 60")
+        self.add(pending_id(ctx), "the bulk export endpoint needs a full minute to finish")
+        self.commit_all("timeout 60")
+        self.start()
+        self.sh("git revert --no-edit HEAD")
+        ctx = self.bash("git revert --no-edit HEAD")
+        self.assertIn('reverted Revert "timeout 60"', ctx)
+        self.assertIn("record why that approach was abandoned", ctx)
+        out = run(["deleted", "full minute"], self.dir).stdout
+        self.assertIn("reverted in", out)
+        self.assertIn("the bulk export endpoint needs a full minute", out)
+        self.assertIn("reverted", run(["log", "app.py"], self.dir).stdout)
+
+    def test_commit_made_outside_a_session_is_recorded(self):
+        run(["init"], self.dir)
+        self.commit_all("why init")
+        self.write(self.read().replace("    return 1", "    return 3"))
+        sha = self.commit_all("helper returns three for the new pager")
+        self.start()
+        shown = self.read_hook()
+        self.assertIn(f"L6 commit {sha}", shown)
+        self.assertIn("helper returns three for the new pager", shown)
+        self.start()  # seen once: not recorded twice
+        self.assertEqual(run(["log", "app.py"], self.dir).stdout.count("new pager"), 1)
+
+    def test_commit_outside_a_session_supersedes_the_reason_it_overrode(self):
+        run(["init"], self.dir)
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        self.commit_all("two")
+        self.start()
+        self.write(self.read().replace("    return 2", "    return 1"))
+        self.commit_all("simplify the helper")
+        self.start()
+        log = run(["log", "app.py"], self.dir).stdout
+        self.assertIn("superseded by #", log)
+        self.assertIn("simplify the helper", log)
+
+    def test_git_mv_keeps_reasons(self):
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        self.commit_all("two")
+        self.sh("git mv app.py client.py && git commit -qm rename")
+        self.assertIn("pair count", run(["show", "client.py"], self.dir).stdout)
+
+    def test_blame_show_at_and_diff(self):
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        first = self.commit_all("two")
+        ctx = self.edit("    return 2", "    return 3")
+        self.add(pending_id(ctx), "helper returns three because the pager shows three rows")
+        second = self.commit_all("three")
+        blame = run(["blame", "app.py"], self.dir).stdout
+        self.assertIn(f"L6    {second}", blame)
+        self.assertIn(f"(in {second}", blame)
+        self.assertIn("pair count", run(["show", "app.py", "--at", first], self.dir).stdout)
+        self.assertNotIn("pair count", run(["show", "app.py"], self.dir).stdout)
+        diff = run(["diff", f"{first}..{second}"], self.dir).stdout
+        self.assertIn("+ L6 choice (unverified): helper returns three", diff)
+        self.assertIn("- L6 choice (unverified): helper returns two because callers expect a pair count  (no longer", diff)
+
+    def test_edit_over_a_user_reason_warns_and_supersedes(self):
+        tr = self.transcript()
+        ctx = self.edit("    return 1", "    return 120", transcript=tr)
+        self.add(pending_id(ctx), 'user: "limited to 120 characters" because a phone widget truncates titles')
+        ctx = self.edit("    return 120", "    return 500", transcript=tr)
+        self.assertIn("made recorded reasons outdated", ctx)
+        self.assertIn('L6 user "limited to 120 characters"', ctx)
+        self.assertIn("stop and ask them, quoting it", ctx)
+        self.add(pending_id(ctx), "the widget was replaced by a full page view, so long titles fit now")
+        log = run(["log", "app.py"], self.dir).stdout
+        self.assertIn("supersedes #", log)
+        self.assertIn("superseded by #", log)
+
+    def test_shell_edit_over_a_reason_warns(self):
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        self.start()
+        self.write(self.read().replace("    return 2", "    return 5"))
+        ctx = self.bash("sed -i '' 's/return 2/return 5/' app.py")
+        self.assertIn("made recorded reasons outdated", ctx)
+        self.assertIn("pair count", ctx)
+
+    def test_later_session_can_cite_a_recorded_user_requirement(self):
+        ctx = self.edit("    return 1", "    return 120", transcript=self.transcript())
+        self.add(pending_id(ctx), 'user: "Titles are limited to 120 characters" because a phone widget truncates them')
+        self.write(self.read().replace("    return 120", "    return 99"))  # someone broke it
+        other = os.path.join(self.dir, "t9.jsonl")
+        with open(other, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Some titles look wrong."}}))
+        ctx = self.edit("    return 99", "    return 120", transcript=other)
+        r = self.add(pending_id(ctx), 'user: "limited to 120 characters" restores the phone widget limit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('user "limited to 120 characters" (recorded', self.read_hook())
+        self.assertIn("cites the user requirement recorded in #", run(["log", "app.py"], self.dir).stdout)
+        r = self.add(pending_id(self.edit("    return 120", "    return 121", transcript=other)),
+                     'user: "limited to 500 characters" the new limit')
+        self.assertIn("nor in a user reason recorded earlier", r.stderr)
+
+    def test_decision_without_an_edit(self):
+        ctx = self.edit("    return 1", "    return 120", transcript=self.transcript())
+        self.add(pending_id(ctx), 'user: "limited to 120 characters" because a phone widget truncates titles')
+        self.read_hook(session="d")
+
+        def stop(msg):
+            r = run(["hook", "stop"], self.dir, stdin=json.dumps({"hook_event_name": "Stop", "session_id": "d",
+                    "cwd": self.dir, "prompt_id": "p", "last_assistant_message": msg}))
+            return json.loads(r.stdout) if r.stdout.strip() else None
+        self.assertIsNone(stop("Done, the helper looks fine."))
+        out = stop("I did not raise it: titles are limited to 120 characters because of the phone widget.")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("decision:", out["reason"])
+        self.assertIsNone(stop("I did not raise it: titles are limited to 120 characters."))  # asked once
+        r = self.add("app.py::return 120", "decision: user asked for 500-char titles; advised keeping 120 for "
+                                          "the phone widget; waiting for their answer")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("L6 decision, choice (unverified): user asked for 500-char titles", self.read_hook())
+
+    def subagent_edit(self, agent):
+        with open(self.file) as f:
+            content = f.read()
+        self.write(content.replace("    return 1", "    return 2"))
+        return hook("edit", {"tool_name": "Edit", "session_id": "s", "cwd": self.dir, "agent_id": agent,
+                             "agent_type": "general-purpose",
+                             "tool_input": {"file_path": self.file, "old_string": "    return 1", "new_string": "    return 2"},
+                             "tool_response": {"originalFile": content}}, self.dir)
+
+    def test_subagent_explains_its_own_changes(self):
+        ctx = self.subagent_edit("a1")
+
+        def sub_stop(agent):
+            r = run(["hook", "subagentstop"], self.dir, stdin=json.dumps(
+                {"hook_event_name": "SubagentStop", "session_id": "s", "cwd": self.dir, "prompt_id": "p",
+                 "agent_id": agent}))
+            return json.loads(r.stdout) if r.stdout.strip() else None
+        self.assertIsNone(sub_stop("a2"))  # another subagent is not asked
+        self.assertEqual(sub_stop("a1")["decision"], "block")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        self.assertIsNone(sub_stop("a1"))
+        self.assertIn("by subagent:general-purpose", run(["log", "app.py"], self.dir).stdout)
+
+    def test_subagent_transcripts_are_evidence_but_not_user_words(self):
+        main = os.path.join(self.dir, "m.jsonl")
+        with open(main, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Fix the flaky helper."}}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content":
+                "<task-notification>the helper must return two for the pager</task-notification>"}}) + "\n")
+        sub = os.path.join(self.dir, "m", "subagents")
+        os.makedirs(sub)
+        with open(os.path.join(sub, "agent-a1.jsonl"), "w") as f:
+            for d in ({"type": "user", "isSidechain": True, "message": {"role": "user", "content":
+                        "Never touch the billing module, only the helper."}},
+                      {"type": "assistant", "message": {"role": "assistant", "content": [
+                          {"type": "tool_use", "id": "x1", "name": "Bash", "input": {"command": "pytest"}}]}},
+                      {"type": "user", "isSidechain": True, "message": {"role": "user", "content": [
+                          {"type": "tool_result", "tool_use_id": "x1", "content": "AssertionError: expected pair count 2"}]}}):
+                f.write(json.dumps(d) + "\n")
+        ctx = self.edit("    return 1", "    return 2", transcript=main)
+        pid = pending_id(ctx)
+        r = self.add(pid, 'user: "the helper must return two for the pager" so the pager lines up')
+        self.assertIn("is not in the user's messages", r.stderr)  # a subagent's result is not the user
+        r = self.add(pid, 'user: "Never touch the billing module" so billing stays as it was')
+        self.assertIn("is not in the user's messages", r.stderr)  # the parent's prompt is not the user
+        r = self.add(pid, 'found: "expected pair count 2" the helper must return the pair count')
+        self.assertEqual(r.returncode, 0, r.stderr)  # the subagent's test output is evidence
+
+    def test_notes_carry_the_session(self):
+        self.start()
+        self.add("app.py::return 1", "helper returns one because callers only count a single page")
+        self.assertIn(" s      current", run(["log", "app.py"], self.dir).stdout)
 
 
 if __name__ == "__main__":
