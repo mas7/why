@@ -20,6 +20,7 @@ Commands:
                                   vs the working tree)
   why deleted [text]              removed code, removed files and reverted commits, with their reasons
   why pending [dir]               list changes still waiting for a reason
+  why fsck [--fix]                check .why: unreadable or duplicate lines, newer format, orphaned files
   why hook start|stop|subagentstop|read|edit|bash   Claude Code hook entry points (JSON on stdin)
   why hook precommit              git pre-commit hook: stages .why/ for the committed files
 
@@ -33,8 +34,10 @@ Reasons carry their source, and quoted sources are checked against the session t
 A user quote may also cite a user requirement recorded in an earlier session.
 """
 
+import contextlib
 import datetime
 import difflib
+import fcntl
 import functools
 import hashlib
 import json
@@ -62,7 +65,7 @@ IGNORED_NAMES = {
     "poetry.lock", "Gemfile.lock", "go.sum", "bun.lockb",
 }
 FILE_OPS = ("create", "rewrite", "delete-file", "note", "decision")
-HISTORY_OPS = ("moved", "reverted", "commit-file")  # history only: never shown as a current reason
+HISTORY_OPS = ("moved", "reverted", "commit-file", "renamed-from")  # history only: never shown as a current reason
 
 
 # ---------- repo + paths ----------
@@ -77,10 +80,16 @@ def repo_root(path):
     d = path if os.path.isdir(path) else os.path.dirname(path)
     while d and not os.path.isdir(d):
         d = os.path.dirname(d)
-    code, out = git(d or ".", "rev-parse", "--show-toplevel")
+    return root_of_dir(d or ".")
+
+
+@functools.lru_cache(maxsize=4096)
+def root_of_dir(d):
+    code, out = git(d, "rev-parse", "--show-toplevel")
     return os.path.realpath(out.strip()) if code == 0 else None
 
 
+@functools.lru_cache(maxsize=8192)  # one hook call may see the same path many times (grep hits)
 def tracked(path, cwd=None):
     """Return (root, rel) when `path` is a file we record reasons for, else None."""
     if not path:
@@ -118,27 +127,61 @@ def read_lines(path):
 
 # ---------- storage ----------
 
-def load(root, rel):
-    out = []
+SCHEMA_VERSION = 1  # "v" of every entry written; a newer one means this why.py is out of date
+WARNED = set()
+
+
+def read_entries(root, rel):
+    """(entries, problems) of one .why file as stored. An exact duplicate line (a union merge of a
+    cherry-picked reason) is read once; lines that aren't JSON are counted, never silently lost."""
+    out, seen, bad = [], set(), []
     try:
-        with open(why_path(root, rel), encoding="utf-8") as f:
-            for line in f:
+        with open(why_path(root, rel), encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
                 line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except ValueError:
-                        pass
+                if not line or line in seen:
+                    continue
+                seen.add(line)
+                try:
+                    e = json.loads(line)
+                    if not isinstance(e, dict):
+                        raise ValueError
+                    out.append(e)
+                except ValueError:
+                    bad.append(n)
     except OSError:
         pass
-    return out
+    return out, bad
+
+
+def load(root, rel, _seen=None):
+    """A file's entries, preceded by the history of the paths it was renamed from."""
+    out, bad = read_entries(root, rel)
+    newer = [e for e in out if isinstance(e.get("v"), int) and e["v"] > SCHEMA_VERSION]
+    if (bad or newer) and rel not in WARNED:
+        WARNED.add(rel)
+        print(f"why: .why/{rel}.jsonl has {len(bad)} unreadable line(s){' (lines ' + ', '.join(map(str, bad[:5])) + ')' if bad else ''}"
+              f"{f' and {len(newer)} entries from a newer why' if newer else ''}; run `why fsck`", file=sys.stderr)
+    seen = (_seen or set()) | {rel}
+    inherited = []
+    for e in out:
+        old = e.get("from")
+        if e.get("op") == "renamed-from" and old and old not in seen:
+            inherited += [{**x, "id": entry_id(x), "moved_from": x.get("moved_from") or old}
+                          for x in load(root, old, seen) if x.get("op") not in HISTORY_OPS + ("delete-file",)]
+    return inherited + out
 
 
 def append(root, rel, entry):
     p = why_path(root, rel)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     entry, n = redact_entry(entry)
+    if entry.get("text") and entry.get("op") not in HISTORY_OPS and "occ" not in entry:
+        k = copies(read_lines(os.path.join(root, rel)) or [], entry["text"])
+        if k > 1:
+            entry["occ"] = k  # duplicated code: see locate
     entry.setdefault("id", entry_id(entry))
+    entry.setdefault("v", SCHEMA_VERSION)
     if n:
         print(f"why: redacted {n} secret(s) before recording reasons for {rel}", file=sys.stderr)
     with open(p, "a", encoding="utf-8") as f:
@@ -236,9 +279,12 @@ def redact_entry(entry):
 
 
 def save_json(path, obj):
+    """Write atomically: a concurrent reader sees the old file or the new one, never half of it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 def load_json(path):
@@ -251,10 +297,12 @@ def load_json(path):
 
 # ---------- locating text ----------
 
-def locate(lines, text, hint, ctx=None):
+def locate(lines, text, hint, ctx=None, occ=1):
     """1-based start line of `text` in `lines` (whitespace-insensitive).
     A reason belongs to its own lines: edits to neighbouring lines don't hide it. When the text
-    occurs more than once, the neighbours (ctx) pick the right copy, then nearness to `hint`."""
+    occurs more than once, the neighbours (ctx) pick the right copy, then nearness to `hint`.
+    Text that had `occ` > 1 copies when recorded must match a neighbour: otherwise, after its own
+    copy is removed, the reason would jump to another copy and never read as outdated."""
     block = [l.strip() for l in text.split("\n")]
     if not any(block):
         return None
@@ -270,13 +318,35 @@ def locate(lines, text, hint, ctx=None):
         cand = (score, -abs(i + 1 - hint), i + 1)
         if best is None or cand > best:
             best = cand
+    if best and best[0] == 0 and (occ or 1) > 1:
+        return None
     return best[2] if best else None
+
+
+def copies(lines, text):
+    """How many times the block `text` occurs in `lines` (compared as stored)."""
+    block = [l.strip() for l in text.split("\n")]
+    flat, n = stored_form(lines), len(block)
+    return sum(1 for i in range(len(flat) - n + 1) if flat[i:i + n] == block) if any(block) else 0
+
+
+def locate_entry(lines, e):
+    return locate(lines, e.get("text", ""), (e.get("lines") or [1])[0], e.get("ctx"), e.get("occ", 1))
+
+
+GENERIC_LINE = re.compile(r"^(return|pass|break|continue|else|elif|end|try|finally|except|[}\])])\b|^[}\])]")
+
+
+def anchor(line, flat):
+    """A neighbour that pins a deletion by itself: it appears once, and isn't a line every function has."""
+    return flat.count(line) == 1 and (substantial(line) or (len(line) >= 12 and not GENERIC_LINE.match(line)))
 
 
 def locate_gap(lines, ctx, hint):
     """Line where deleted text used to sit, found by its neighbours ctx=[before, after].
-    Both neighbours matching wins; one matching (non-trivial) neighbour is enough, so a deletion's
-    reason survives an edit to the line next to it. Ties go to the position nearest `hint`."""
+    Both neighbours matching wins; one matching neighbour is enough if it is a distinctive, unique line
+    (see anchor), so a deletion's reason survives an edit to the line next to it, but doesn't land on
+    any `return result`. Ties go to the position nearest `hint`."""
     if not ctx:
         return None
     before, after = (c.strip() if c is not None else None for c in ctx)
@@ -287,8 +357,8 @@ def locate_gap(lines, ctx, hint):
         a_ok = (after is None and i == len(flat)) or (i < len(flat) and after is not None and flat[i] == after)
         if b_ok and a_ok:
             score = 2
-        elif (b_ok and before and len(before) >= 3) or (a_ok and after and len(after) >= 3):
-            score = 1
+        elif (b_ok and before and anchor(before, flat)) or (a_ok and after and anchor(after, flat)):
+            score = 1  # one neighbour is enough only if it is distinctive and appears once
         else:
             continue
         pos = max(i, 1)
@@ -359,7 +429,7 @@ def reasons(root, rel, windows=None, entries=None, lines=None):
             n = line_breaks(e.get("removed", "")) + 1
             loc = f"L{pos} (deleted {n} line{'s' if n > 1 else ''} here)"
         else:
-            s_ = locate(lines, e.get("text", ""), hint, e.get("ctx"))
+            s_ = locate_entry(lines, e)
             if s_ is None:
                 continue
             t = s_ + e.get("text", "").count("\n")
@@ -420,7 +490,7 @@ def render(rel, items, omitted=0):
             f'<why file="{rel}">\n{body}{more}\n</why>')
 
 
-def unseen(root, rel, items, inp):
+def unseen(root, rel, items, inp, save=True):
     """Drop reasons already shown in this session (the list resets at SessionStart, incl. compaction).
     Remembers the user quotes shown, so Stop can tell when the agent ends by citing one."""
     st = load_state(root, inp)
@@ -432,14 +502,23 @@ def unseen(root, rel, items, inp):
         m = re.match(r'(?:.* for user goal |(?:decision, )?user )"(.+)"(?: \(recorded [^)]*\))?$', k[-2] if len(k) >= 3 else "")
         if m and m.group(1) not in quotes and len(quotes) < 50:
             quotes.append(m.group(1))
-    save_json(state_path(root), st)
+    if save:
+        save_state(root, st)
     return fresh
 
 
-def show_reasons(root, rel, windows, inp):
+def show_reasons(root, rel, windows, inp, room=None):
+    """The <why> block for lines just read, or "" if nothing new; None if it doesn't fit in `room`
+    characters (then it isn't marked as shown)."""
     items, omitted = reasons(root, rel, windows)
-    items = unseen(root, rel, items, inp)
-    return render(rel, items, omitted) if items else ""
+    fresh = unseen(root, rel, items, inp, save=False)
+    if not fresh:
+        return ""
+    text = render(rel, fresh, omitted)
+    if room is not None and len(text) > room:
+        return None
+    unseen(root, rel, items, inp)
+    return text
 
 
 # ---------- hooks ----------
@@ -463,7 +542,7 @@ def new_pending(root, entries, inp, desc=""):
     save_json(os.path.join(pending_dir(root), pid + ".json"), rec)
     st = load_state(root, inp)
     st["changed"] = True
-    save_json(state_path(root), st)
+    save_state(root, st)
     return pid
 
 
@@ -475,8 +554,8 @@ def invalidated(root, rel, before, after):
         if e.get("op") in HISTORY_OPS or e.get("op") == "delete" or not text or not text.strip():
             continue
         hint = (e.get("lines") or [1])[0]
-        pos = locate(before, text, hint, e.get("ctx"))
-        if pos and not locate(after, text, hint, e.get("ctx")):
+        pos = locate_entry(before, e)
+        if pos and not locate_entry(after, e):
             out[entry_id(e)] = (pos, e)
     return sorted(out.values(), key=lambda p: (p[1].get("source") not in ("user", "found"), p[0]))
 
@@ -499,7 +578,7 @@ def supersede(entries, rel, gone):
 
 def pending_records(root):
     pd = pending_dir(root)
-    names = sorted(n for n in os.listdir(pd) if n.endswith(".json") and n not in ("state.json", "seen.json")) if os.path.isdir(pd) else []
+    names = sorted(n for n in os.listdir(pd) if re.fullmatch(r"[0-9a-f]{6}\.json", n)) if os.path.isdir(pd) else []
     return [(n[:-5], os.path.join(pd, n), load_json(os.path.join(pd, n)) or {}) for n in names]
 
 
@@ -529,7 +608,7 @@ def first_prompt(root, inp):
     first = not st.get("format_shown")
     if first:
         st["format_shown"] = True
-        save_json(state_path(root), st)
+        save_state(root, st)
     return first
 
 
@@ -629,37 +708,38 @@ def hook_edit(inp):
         return
     note_baseline(root, rel, inp)
 
+    session = inp.get("session_id", "")
     gone = invalidated(root, rel, original.split("\n"), lines) if original is not None else []
-    if tool == "Write":
-        moved = carried_note(rel, carry_reasons(root, rel, inp.get("session_id", "")))
-        op = "rewrite" if tr.get("type") == "update" or (tr.get("type") is None and original) else "create"
-        entries = [{"op": op, "file": rel, "lines": [1, len(lines)]}]
-        moved += supersede(entries, rel, gone)
-        pid = new_pending(root, entries, inp, f"{'created' if op == 'create' else 'rewrote'} {rel}")
-        note = ""
-        prior = [e for e in load(root, rel) if e.get("op") == "delete-file"]
-        if prior and op == "create":
-            note = f"\nNote: this path was deleted before: {clean(prior[-1].get('why', ''))}"
-        emit(ask(f"{'created' if op == 'create' else 'rewrote'} {rel}", pid, rel, decisions=True,
-                 first=first_prompt(root, inp)) + note + moved)
-        return
-
-    entries, desc = [], []
-    for ed in (ti.get("edits") if tool == "MultiEdit" else [ti]) or []:
-        e, d = edit_entries(rel, lines, original, ed.get("old_string", ""), ed.get("new_string", ""))
-        entries += e
-        desc += d
-    added = {n for e in entries if e["op"] == "update" for n in range(e["lines"][0], e["lines"][1] + 1)}
-    moved = carried_note(rel, carry_reasons(root, rel, inp.get("session_id", ""), region=added))
-    moved += supersede(entries, rel, gone)
+    creating = tool == "Write" and not (tr.get("type") == "update" or (tr.get("type") is None and original))
+    if creating:
+        entries, desc, what = [{"op": "create", "file": rel, "lines": [1, len(lines)]}], [], f"created {rel}"
+    elif original is not None:
+        # the whole before/after diff: covers replace_all, MultiEdit and Write rewrites (with their deletions)
+        entries, desc = collapse(rel, lines, *edit_entries(rel, lines, original, original, "\n".join(lines)))
+        what = f"{'rewrote' if tool == 'Write' else 'changed'} {rel} ({', '.join(desc)})"
+    else:
+        entries, desc = [], []
+        for ed in (ti.get("edits") if tool == "MultiEdit" else [ti]) or []:
+            e, d = edit_entries(rel, lines, original, ed.get("old_string", ""), ed.get("new_string", ""))
+            entries += e
+            desc += d
+        what = f"changed {rel} ({', '.join(desc)})"
+    added = None if creating else {n for e in entries if e["op"] == "update" for n in range(e["lines"][0], e["lines"][1] + 1)}
+    moved = carried_note(rel, carry_reasons(root, rel, session, region=added)) + settle_moves(root, rel, session)
+    away = moved_ids(root, rel)
+    moved += supersede(entries, rel, [g for g in gone if entry_id(g[1]) not in away])  # a move supersedes nothing
     if not entries:
         if moved:
             emit(moved.strip())
         return
-    pid = new_pending(root, entries, inp, f"changed {rel} ({', '.join(desc)})")
+    pid = new_pending(root, entries, inp, what)
     changed = sum(e["lines"][1] - e["lines"][0] + 1 for e in entries if e["op"] == "update")
-    emit(ask(f"changed {rel} ({', '.join(desc)})", pid, rel, decisions=changed > BIG_EDIT,
-             first=first_prompt(root, inp)) + moved)
+    note = ""
+    prior = [e for e in load(root, rel) if e.get("op") == "delete-file"]
+    if prior and creating:
+        note = f"\nNote: this path was deleted before: {clean(prior[-1].get('why', ''))}"
+    big = creating or changed > BIG_EDIT or any(e["op"] == "rewrite" for e in entries)
+    emit(ask(what, pid, rel, decisions=big, first=first_prompt(root, inp)) + note + moved)
 
 
 # ---------- moves ----------
@@ -687,7 +767,10 @@ def substantial(text):
     return len(block) >= 2 or (len(block) == 1 and (len(block[0]) >= 20 or bool(DISTINCT_NAME.search(block[0]))))
 
 
-def carry_reasons(root, dest, session, only_from=None, region=None):
+IMPORT_LINE = re.compile(r"^(from\s+\S+\s+import|import|require|use|using|#include|#import)\b|^(const|let|var)\s.*\brequire\(")
+
+
+def carry_reasons(root, dest, session, only_from=None, region=None, only_ids=None):
     """Copy line reasons whose code now also appears in `dest`, within `region` (the line numbers this
     change added; None = the whole file, for a new file). Code that was already in `dest` before this
     change isn't a move, even if an identical line exists elsewhere. Returns the source files."""
@@ -700,13 +783,19 @@ def carry_reasons(root, dest, session, only_from=None, region=None):
     for src in all_why_files(root):
         if src == dest or (only_from and src not in only_from):
             continue
+        src_lines = read_lines(os.path.join(root, src))  # None: the source file is gone
         for e in load(root, src):
+            if only_ids is not None and entry_id(e) not in only_ids:
+                continue
             if e.get("op") == "delete" and (e.get("why"), e.get("removed")) not in have:
                 ctx = e.get("ctx") or [None, None]
                 if all(c and substantial(c) for c in ctx) and ctx[0].strip() in present and ctx[1].strip() in present:
                     flat = stored_form(lines)
                     gaps = [i for i in range(1, len(flat)) if flat[i - 1] == ctx[0].strip() and flat[i] == ctx[1].strip()]
                     if len(gaps) == 1 and (region is None or gaps[0] in region or gaps[0] + 1 in region):
+                        if src_lines is not None and locate_gap(src_lines, ctx, (e.get("lines") or [1])[0]):
+                            maybe_moved(root, session, dest, src, e)  # the gap is still in the source: not yet a move
+                            continue
                         append(root, dest, {**e, "id": entry_id(e), "lines": [gaps[0], gaps[0]], "moved_from": src,
                                             "moved_at": today(), "session": session})
                         have.add((e.get("why"), e.get("removed")))
@@ -717,6 +806,8 @@ def carry_reasons(root, dest, session, only_from=None, region=None):
                 continue
             if not substantial(text) or not all(l.strip() in present for l in text.split("\n") if l.strip()):
                 continue
+            if "\n" not in text.strip() and IMPORT_LINE.match(text.strip()):
+                continue  # imports repeat across files: the same line elsewhere is not this code
             if "\n" not in text.strip() and sum(l == text.strip() for l in stored_form(lines)) != 1:
                 continue  # a single line must be unique in the destination to be sure it's the same code
             pos = locate(lines, text, (e.get("lines") or [1])[0], e.get("ctx"))
@@ -725,28 +816,64 @@ def carry_reasons(root, dest, session, only_from=None, region=None):
             end = pos + text.count("\n")
             if region is not None and not all(n in region for n in range(pos, end + 1)):
                 continue  # this code was not added by the current change
+            if src_lines is not None and locate_entry(src_lines, e) is not None:
+                maybe_moved(root, session, dest, src, e)  # still in the source: a copy, unless removed later
+                continue
             append(root, dest, {**e, "id": entry_id(e), "lines": [pos, end], "ctx": context_of(lines, pos, end), "moved_from": src,
                                 "moved_at": today(), "session": session})
-            append(root, src, {"op": "moved", "to": dest, "text": text, "why": e.get("why"),
+            append(root, src, {"op": "moved", "to": dest, "text": text, "why": e.get("why"), "of": entry_id(e),
                                "source": e.get("source"), "at": today(), "session": session})
             have.add((e.get("why"), text))
             carried.append(src)
     return carried
 
 
+def maybe_moved(root, session, dest, src, e):
+    """Code that appeared in `dest` while still in `src`: a move if this session later removes it
+    from `src` (refactors write the new file first), a copy otherwise. See settle_moves."""
+    if not session:
+        return
+    p = session_path(root, session)
+    st = load_json(p) or {"session": session}
+    cand = st.setdefault("maybe_moved", [])
+    if [dest, src, entry_id(e)] not in cand and len(cand) < 500:
+        cand.append([dest, src, entry_id(e)])
+        save_json(p, st)
+
+
+def settle_moves(root, src, session):
+    """`src` just changed: carry the reasons of code copied out of it earlier in this session that is
+    now gone from it (so it was a move). Returns the carried note."""
+    p = session_path(root, session)
+    mine = [c for c in (load_json(p) or {}).get("maybe_moved") or [] if c[1] == src]
+    notes = ""
+    for dest in sorted({c[0] for c in mine}):
+        if carry_reasons(root, dest, session, only_from={src}, only_ids={c[2] for c in mine if c[0] == dest}):
+            notes += carried_note(dest, [src])
+    st = load_json(p) or {}
+    done = {(d, i) for d in {c[0] for c in mine} for i in (entry_id(e) for e in load(root, d))}
+    st["maybe_moved"] = [c for c in st.get("maybe_moved", []) if (c[0], c[2]) not in done]
+    save_json(p, st)
+    return notes
+
+
+def moved_ids(root, rel):
+    """Ids of reasons of `rel` that now live in another file (carried there)."""
+    return {e["of"] for e in load(root, rel) if e.get("op") == "moved" and e.get("of")}
+
+
 def carry_file(root, old, new, session):
-    """A renamed file keeps its whole history (file-level and deletion reasons included)."""
-    have = {(e.get("why"), e.get("text")) for e in load(root, new)}
-    moved = 0
-    for e in load(root, old):
-        if e.get("op") in HISTORY_OPS or (e.get("why"), e.get("text")) in have:
-            continue
-        append(root, new, {**e, "id": entry_id(e), "moved_from": old, "moved_at": today(), "session": session})
-        moved += 1
-    if moved:
+    """A renamed file keeps its whole history: the new path's file gets one pointer to the old one
+    (load follows it), instead of a copy of every entry. Returns how many reasons it now inherits."""
+    if any(e.get("op") == "renamed-from" and e.get("from") == old for e in read_entries(root, new)[0]):
+        return 0
+    n = sum(1 for e in load(root, old) if e.get("op") not in HISTORY_OPS + ("delete-file",))
+    if n:
+        append(root, new, {"op": "renamed-from", "from": old, "why": f"renamed from {old}", "at": today(),
+                           "session": session})
         append(root, old, {"op": "moved", "to": new, "why": f"file renamed to {new}", "at": today(),
                            "session": session})
-    return moved
+    return n
 
 
 def carried_note(dest, sources):
@@ -763,8 +890,37 @@ def carried_note(dest, sources):
 MAX_RUNS = 30
 
 
-def state_path(root):
-    return os.path.join(pending_dir(root), "state.json")
+# State is split: the tree baseline (file blobs and HEAD) is shared by every session in the checkout,
+# so one session's start can't hide another's changes; what a session was shown and asked is its own.
+TREE_KEYS = ("files", "head")
+
+
+def tree_path(root):
+    return os.path.join(pending_dir(root), "tree.json")
+
+
+def session_path(root, session):
+    return os.path.join(pending_dir(root), f"session-{re.sub(r'[^A-Za-z0-9_-]', '', session or '') or 'none'}.json")
+
+
+def save_state(root, st, tree=False):
+    """Save a session's state; with tree=True also the shared baseline it carries."""
+    if tree:
+        save_json(tree_path(root), {k: st[k] for k in TREE_KEYS if k in st})
+    save_json(session_path(root, st.get("session")), {k: v for k, v in st.items() if k not in TREE_KEYS})
+
+
+@contextlib.contextmanager
+def locked(root):
+    """Hooks of parallel sessions (or parallel tool calls) run one at a time per checkout, so two
+    of them never diff against the same baseline and record the same change twice."""
+    os.makedirs(pending_dir(root), exist_ok=True)
+    with open(os.path.join(pending_dir(root), "lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def keep(rel):
@@ -987,24 +1143,59 @@ def dirty(root):
     return names
 
 
+MAX_BLOB = 1_000_000
+
+
 def snapshot(root):
-    return {n: blob_of(root, n) for n in dirty(root)}
+    """{path: blob id} for every file that differs from HEAD, hashed in one batch. Files up to
+    MAX_BLOB are written to git's object store (their earlier text is read back to diff); larger
+    ones are only hashed, so a regenerated data file doesn't bloat .git."""
+    names = sorted(dirty(root))
+    small, big = [], []
+    for n in names:
+        p = os.path.join(root, n)
+        if os.path.isfile(p):
+            (small if os.path.getsize(p) <= MAX_BLOB else big).append(n)
+    ids = {**hash_objects(root, small, write=True), **hash_objects(root, big, write=False)}
+    return {n: ids.get(n) for n in names}
+
+
+def hash_objects(root, paths, write):
+    if not paths:
+        return {}
+    if any("\n" in p for p in paths):
+        return {p: blob_of(root, p) for p in paths}
+    r = subprocess.run(["git", "-C", root, "hash-object", *(["-w"] if write else []), "--stdin-paths"],
+                       input="\n".join(paths) + "\n", capture_output=True, text=True)
+    out = r.stdout.split()
+    return dict(zip(paths, out)) if r.returncode == 0 and len(out) == len(paths) else {p: blob_of(root, p) for p in paths}
 
 
 def load_state(root, inp):
-    st = load_json(state_path(root)) or {}
-    if st.get("session") != inp.get("session_id", ""):  # SessionStart didn't run for this session
-        st = {"session": inp.get("session_id", ""), "files": snapshot(root), "head": head_sha(root)}
+    session = inp.get("session_id", "")
+    st = load_json(session_path(root, session)) or {"session": session}
+    tree = load_json(tree_path(root))
+    st.update(tree if tree is not None else {"files": snapshot(root), "head": head_sha(root)})
     if inp.get("transcript_path"):
         st["transcript"] = inp["transcript_path"]
     return st
+
+
+def session_state(root, session=None):
+    """A session's saved state: the given one, this Claude Code session's, or the latest one."""
+    session = session or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if session:
+        return load_json(session_path(root, session)) or {}
+    pd = pending_dir(root)
+    files = [os.path.join(pd, n) for n in os.listdir(pd) if n.startswith("session-")] if os.path.isdir(pd) else []
+    return load_json(max(files, key=os.path.getmtime)) or {} if files else {}
 
 
 def note_baseline(root, rel, inp):
     """After an Edit/Write, the file's new content is the baseline for shell-change detection."""
     st = load_state(root, inp)
     st.setdefault("files", {})[rel] = blob_of(root, rel)
-    save_json(state_path(root), st)
+    save_state(root, st, tree=True)
 
 
 def hook_start(inp):
@@ -1017,8 +1208,9 @@ def hook_start(inp):
     synced = sorted(set(sync_commits(root, (load_json(seen_path(root)) or {}).get("head"), head)))
     set_seen(root, head)
     relink(root)
-    save_json(state_path(root), {"session": inp.get("session_id", ""), "head": head,
-                                 "transcript": inp.get("transcript_path"), "files": snapshot(root)})
+    save_state(root, {"session": inp.get("session_id", ""), "head": head,
+                      "transcript": inp.get("transcript_path"), "files": snapshot(root)}, tree=True)
+    prune_sessions(root)
     c = short_cmd()
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
         "This repo records why code was written (the `why` tool). If a task conflicts with a `user` reason, stop "
@@ -1113,10 +1305,16 @@ def hook_bash(inp):
     cmd = (inp.get("tool_input") or {}).get("command", "")
     tr = inp.get("tool_response") if isinstance(inp.get("tool_response"), dict) else {}
     reads, raw = shell_reads(cmd, inp.get("cwd") or root, tr.get("stdout", ""))
-    for (r, rel), win in reads.items():
-        text = show_reasons(r, rel, win, inp)
-        if text:
+    skipped = []
+    for (r, rel), win in sorted(reads.items()):
+        text = show_reasons(r, rel, win, inp, room=READ_BUDGET - len(text_of(parts)))
+        if text is None:
+            skipped.append(rel)
+        elif text:
             parts.append(text)
+    if skipped:  # a broad search must surface reasons, not flood the context with every file's history
+        parts.append(f"why: {len(skipped)} more file(s) in this output have recorded reasons: "
+                     f"{', '.join(skipped[:10])}{' ...' if len(skipped) > 10 else ''}. `{short_cmd()} show <file>` prints them.")
     if raw:
         for a in sorted(raw):
             rel = a.split(".why/", 1)[1][:-len(".jsonl")] if a.endswith(".jsonl") and "*" not in a else None
@@ -1126,6 +1324,10 @@ def hook_bash(inp):
                     parts.append(render(rel, items, omitted))
         parts.append(f"Note: .why/*.jsonl is raw history and includes outdated reasons; the current ones are "
                      f"shown automatically, or run `{short_cmd()} show <file>`.")
+    if read_only(cmd):  # nothing can have changed: skip the snapshot (the costly part on big repos)
+        if parts:
+            emit("\n\n".join(parts))
+        return
     st = load_state(root, inp)
     base = st.get("files", {})
     now = snapshot(root)
@@ -1145,7 +1347,7 @@ def hook_bash(inp):
         moved = relink(root)
         parts += [f"why: {a} was renamed to {b} in git; its reasons moved with it." for a, b in moved]
         st.update({"files": now, "head": new_head})
-        save_json(state_path(root), st)
+        save_state(root, st, tree=True)
         set_seen(root, new_head)
         if parts:
             emit("\n\n".join(parts))
@@ -1156,34 +1358,15 @@ def hook_bash(inp):
         rels |= {r for r in changed_files(root, ref, new_head) if keep(r)}
     reverted = restore_reverted_range(root, ref, new_head) if "revert" in ops and ref != "HEAD" else []
     entries, desc, regions, gone_by = [], [], {}, {}
-    for rel in sorted(rels):
-        old = base[rel] if rel in base else blob_at(root, ref, rel)
-        new = now[rel] if rel in now else head_blob(root, rel)
-        if old == new:
-            continue
-        if old is None:
-            if is_text(root, rel):
-                lines = read_lines(os.path.join(root, rel)) or []
-                entries.append({"op": "create", "file": rel, "lines": [1, len(lines)]})
-                desc.append(f"created {rel}")
-        elif new is None:
-            drop_pending_for(root, rel)
-            if blob_at(root, ref, rel) is None and not load(root, rel):
-                continue  # never committed nor explained: scratch output, nothing to record
-            entries.append({"op": "delete-file", "file": rel})
-            desc.append(f"deleted {rel}")
-        elif is_text(root, rel):
-            lines = read_lines(os.path.join(root, rel)) or []
-            before = blob_text(root, old)
-            e, d = edit_entries(rel, lines, before, before, "\n".join(lines))
-            regions[rel] = {n for x in e if x["op"] == "update" for n in range(x["lines"][0], x["lines"][1] + 1)}
-            if len(e) > MAX_RUNS:
-                e, d = [{"op": "rewrite", "file": rel, "lines": [1, len(lines)]}], ["rewrote it"]
-            gone_by[rel] = invalidated(root, rel, before.split("\n"), lines)
-            entries += e
-            desc.append(f"{rel} ({', '.join(d)})")
-    st.update({"files": now, "head": new_head})
-    save_json(state_path(root), st)
+    try:
+        for rel in sorted(rels):
+            try:  # one odd file (encoding, permissions, a race) skips only itself
+                change_entries(root, rel, base, now, ref, entries, desc, regions, gone_by)
+            except Exception as exc:
+                log_error(["bash", rel], exc)
+    finally:
+        st.update({"files": now, "head": new_head})  # always advance the baseline, or every later command fails too
+        save_state(root, st, tree=True)
     set_seen(root, new_head)
     if reverted:
         desc.insert(0, f"reverted {reverted[0]}")
@@ -1202,8 +1385,13 @@ def hook_bash(inp):
         note = carried_note(rel, carry_reasons(root, rel, session, region=regions.get(rel)))
         if note:
             notes.append(note.strip())
+    for rel in sorted({e["file"] for e in entries}):
+        note = settle_moves(root, rel, session)
+        if note:
+            notes.append(note.strip())
     parts += notes
-    warn = "".join(supersede(entries, rel, gone) for rel, gone in gone_by.items())
+    warn = "".join(supersede(entries, rel, [g for g in gone if entry_id(g[1]) not in moved_ids(root, rel)])
+                   for rel, gone in gone_by.items())
     if entries:
         pid = new_pending(root, entries, inp, "shell: " + "; ".join(desc))
         big = any(e["op"] in ("create", "rewrite") for e in entries)
@@ -1213,6 +1401,87 @@ def hook_bash(inp):
                          first=first_prompt(root, inp)) + warn)
     if parts:
         emit("\n\n".join(parts))
+
+
+def change_entries(root, rel, base, now, ref, entries, desc, regions, gone_by):
+    """Pending entries for one file that changed between the baseline and now."""
+    old = base[rel] if rel in base else blob_at(root, ref, rel)
+    new = now[rel] if rel in now else head_blob(root, rel)
+    if old == new:
+        return
+    if old is None:
+        if is_text(root, rel):
+            lines = read_lines(os.path.join(root, rel)) or []
+            entries.append({"op": "create", "file": rel, "lines": [1, len(lines)]})
+            desc.append(f"created {rel}")
+    elif new is None:
+        drop_pending_for(root, rel)
+        if blob_at(root, ref, rel) is None and not load(root, rel):
+            return  # never committed nor explained: scratch output, nothing to record
+        entries.append({"op": "delete-file", "file": rel})
+        desc.append(f"deleted {rel}")
+    elif os.path.getsize(os.path.join(root, rel)) > MAX_BLOB:  # too big to diff by line (not stored)
+        entries.append({"op": "rewrite", "file": rel, "lines": [1, 1]})
+        desc.append(f"{rel} (changed)")
+    elif is_text(root, rel):
+        lines = read_lines(os.path.join(root, rel)) or []
+        before = blob_text(root, old)
+        e, d = collapse(rel, lines, *edit_entries(rel, lines, before, before, "\n".join(lines)))
+        regions[rel] = {n for x in e if x["op"] == "update" for n in range(x["lines"][0], x["lines"][1] + 1)}
+        gone_by[rel] = invalidated(root, rel, before.split("\n"), lines)
+        entries += e
+        desc.append(f"{rel} ({', '.join(d)})")
+
+
+def collapse(rel, lines, e, d):
+    """Past MAX_RUNS changed runs, the updates become one 'rewrite'; deletions stay, with their text,
+    so `why deleted` still finds removed code."""
+    if len(e) <= MAX_RUNS:
+        return e, d
+    dels = [x for x in e if x["op"] == "delete"]
+    return [{"op": "rewrite", "file": rel, "lines": [1, len(lines)]}] + dels, ["rewrote it"] + (
+        [f"removed {len(dels)} block(s)"] if dels else [])
+
+
+READ_BUDGET = 6000
+READ_ONLY = READERS | {"ls", "pwd", "wc", "echo", "printf", "which", "stat", "file", "tree", "du", "df", "true",
+                       "date", "env", "whoami", "diff", "cmp", "sort", "uniq", "cut", "tr", "jq", "basename",
+                       "dirname", "realpath", "type", "why"}
+GIT_READS = {"status", "log", "diff", "show", "blame", "grep", "ls-files", "rev-parse", "describe", "shortlog"}
+
+
+def read_only(command):
+    """A command that can't change files: only readers, no redirection, no in-place sed, no find
+    -delete/-exec, and only read-only git subcommands."""
+    if re.search(r"[>`]|\$\(|\btee\b", command):
+        return False
+    try:
+        toks = shlex.split(command)
+    except ValueError:
+        return False
+    seg = []
+    for tok in toks + [";"]:
+        if tok in SEPARATORS:
+            if seg:
+                prog = os.path.basename(seg[0])
+                if prog == "git":
+                    sub = next((t for t in seg[1:] if not t.startswith("-")), "")
+                    if sub not in GIT_READS:
+                        return False
+                elif prog == "find":
+                    if any(t in ("-delete", "-exec", "-execdir", "-ok") for t in seg):
+                        return False
+                elif prog not in READ_ONLY or (prog == "sed" and any(t.startswith("-i") for t in seg)) \
+                        or (prog == "why" and len(seg) > 1 and seg[1] in ("add", "init", "hook", "fsck")):
+                    return False
+            seg = []
+        else:
+            seg.append(tok)
+    return True
+
+
+def text_of(parts):
+    return "\n\n".join(parts)
 
 
 STOP_BLOCKS = 2
@@ -1237,7 +1506,7 @@ def hook_stop(inp, agent=None):
     if blocks.get("n", 0) >= STOP_BLOCKS:
         return
     st.update({"stop_turn": turn, "stop_blocks": {"n": blocks.get("n", 0) + 1}})
-    save_json(state_path(root), st)
+    save_state(root, st)
     listing = "\n".join(f"  {pid}: {rec.get('desc') or ', '.join(e.get('file', '') for e in rec.get('entries', []))}"
                         for pid, rec in mine)
     cmd = " ".join(f'{pid} "<reason>"' for pid, _ in mine)
@@ -1267,7 +1536,7 @@ def ask_decision(root, st, inp):
     if not hit:
         return
     st["decision_asked"] = True
-    save_json(state_path(root), st)
+    save_state(root, st)
     print(json.dumps({"decision": "block", "reason": (
         f'why: you ended by citing the recorded user reason "{hit}" without changing code. Record this for the '
         f"next agent, even if the question is still open (then say what is open): what was asked, what you "
@@ -1504,26 +1773,33 @@ def user_sentence(quote, user_raw):
     return quote
 
 
-def repo_term_counts(root):
-    """How many non-blank lines of the repo's text files contain each term (document frequency)."""
+SAMPLE_FILES = 2000
+
+
+def term_counts(root, words):
+    """(estimated document frequency of each of `words`, estimated non-blank lines) over the repo's
+    text files. The question is only whether a term is on more than a few percent of lines, so an
+    evenly spaced sample of at most SAMPLE_FILES files, scaled up, answers it at any repo size."""
     code, out = git(root, "ls-files", "-co", "--exclude-standard", "-z")
-    df, total = {}, 0
-    for rel in (out.split("\0") if code == 0 else []):
-        if not rel or not keep(rel):
-            continue
+    files = [f for f in (out.split("\0") if code == 0 else []) if f and keep(f)]
+    sample = files[::max(1, len(files) // SAMPLE_FILES)]
+    words = set(words)
+    df, total = dict.fromkeys(words, 0), 0
+    for rel in sample:
         p = os.path.join(root, rel)
         try:
-            if os.path.getsize(p) > 1_000_000 or not is_text(root, rel):
+            if os.path.getsize(p) > MAX_BLOB or not is_text(root, rel):
                 continue
             with open(p, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     if line.strip():
                         total += 1
-                        for t in terms(line):
-                            df[t] = df.get(t, 0) + 1
+                        for t in terms(line) & words:
+                            df[t] += 1
         except OSError:
             continue
-    return df, total
+    scale = len(files) / len(sample) if sample else 1
+    return {w: round(n * scale) for w, n in df.items()}, round(total * scale)
 
 
 def term_match(a, b):
@@ -1676,11 +1952,11 @@ def cmd_add(pairs):
     targets = [pairs[i] for i in range(0, len(pairs), 2)]
     pendings = {t: find_pending(t) for t in targets if re.fullmatch(r"[0-9a-f]{6}", t)}
     here = repo_root(os.getcwd())
-    state = (load_json(state_path(here)) or {}) if here else {}
+    rec_session = next((load_json(p).get("session") for _, p in pendings.values() if p), None)
+    state = session_state(here, rec_session) if here else {}
     transcript = next((load_json(p).get("transcript") for _, p in pendings.values() if p), None) or state.get("transcript")
     sources = None if human else transcript_sources(transcript)
     user_raw = sources["user"] if sources else ""
-    counts = {}
 
     def settle(entry):
         if entry.get("source") != "user":
@@ -1688,9 +1964,8 @@ def cmd_add(pairs):
         if CHOICE.match(entry.get("why", "")):
             return as_goal(entry)
         if entry.get("text"):
-            if "df" not in counts:
-                counts["df"], counts["total"] = repo_term_counts(repo_root(os.getcwd()) or ".")
-            if not about_code(entry["quote"], entry["text"], user_raw, counts["df"], counts["total"]):
+            df, total = term_counts(repo_root(os.getcwd()) or ".", terms(entry["text"]))
+            if not about_code(entry["quote"], entry["text"], user_raw, df, total):
                 return as_goal(entry)
         return entry
     writes, done = [], []  # resolve and validate everything first; write nothing if any target fails
@@ -1765,6 +2040,8 @@ def entry_status(e, lines):
         return "reverted", f"{e.get('reverted', '?')} in {e.get('commit', '?')}"
     if op == "commit-file":
         return "commit", f"file {e.get('change', 'changed')}"
+    if op == "renamed-from":
+        return "renamed", f"from {e.get('from')}"
     if op in FILE_OPS and "text" not in e:
         return "file", ""
     if lines is None:
@@ -1773,7 +2050,7 @@ def entry_status(e, lines):
     if op == "delete":
         pos = locate_gap(lines, e.get("ctx"), hint)
         return ("deleted code", f"at L{pos}") if pos else ("outdated", "context gone")
-    s_ = locate(lines, e.get("text", ""), hint, e.get("ctx"))
+    s_ = locate_entry(lines, e)
     if s_ is None:
         return "outdated", "lines changed"
     t = s_ + e.get("text", "").count("\n")
@@ -1813,7 +2090,7 @@ def cmd_log(target):
     rows, counts = [], {}
     for e in entries:
         status, where = entry_status(e, lines)
-        if window and status not in ("file", "reverted", "commit"):
+        if window and status not in ("file", "reverted", "commit", "renamed"):
             orig = e.get("lines") or [0, 0]
             m = re.match(r"L(\d+)(?:-(\d+))?", where or "")
             cur = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else None
@@ -1986,6 +2263,57 @@ def cmd_diff(spec):
         print(f"why: no reason changes between {a} and {b or 'the working tree'}")
 
 
+def cmd_fsck(fix=False, d="."):
+    """Check .why: unreadable lines, exact duplicates, entries from a newer why, and reasons whose file
+    is gone without a recorded deletion or rename. --fix drops unreadable and duplicate lines."""
+    root = repo_root(os.path.abspath(d))
+    if not root:
+        sys.exit("why: not inside a git repository")
+    relink(root)
+    problems = 0
+    for rel in sorted(all_why_files(root)):
+        p = why_path(root, rel)
+        with open(p, encoding="utf-8", errors="replace") as f:
+            raw = f.read().split("\n")
+        keep_lines, seen, bad, dup, newer = [], set(), [], [], 0
+        for n, line in enumerate(raw, 1):
+            t = line.strip()
+            if not t:
+                continue
+            try:
+                e = json.loads(t)
+                if not isinstance(e, dict):
+                    raise ValueError
+            except ValueError:
+                bad.append(n)
+                continue
+            if t in seen:
+                dup.append(n)
+                continue
+            seen.add(t)
+            newer += isinstance(e.get("v"), int) and e["v"] > SCHEMA_VERSION
+            keep_lines.append(t)
+        entries = [json.loads(t) for t in keep_lines]
+        gone = not os.path.exists(os.path.join(root, rel)) and not any(
+            e.get("op") in ("delete-file", "moved", "commit-file") and not e.get("text") for e in entries)
+        notes = ([f"{len(bad)} unreadable line(s): {', '.join(map(str, bad[:10]))}"] if bad else []) + \
+                ([f"{len(dup)} duplicate line(s)"] if dup else []) + \
+                ([f"{newer} entries from a newer why (update why)"] if newer else []) + \
+                (["file is gone, with no recorded deletion or rename (`git log --follow` may know where it went)"]
+                 if gone else [])
+        if notes:
+            problems += 1
+            print(f".why/{rel}.jsonl: " + "; ".join(notes))
+        if fix and (bad or dup):
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(keep_lines) + "\n")
+            os.replace(tmp, p)
+            print(f"  fixed: removed {len(bad) + len(dup)} line(s) (they remain in git history)")
+    print("why: .why is consistent" if not problems else f"why: {problems} file(s) with problems"
+          + ("" if fix else "; `why fsck --fix` removes unreadable and duplicate lines"))
+
+
 def cmd_pending(d):
     root = repo_root(os.path.abspath(d))
     recs = pending_records(root) if root else []
@@ -2083,6 +2411,22 @@ def hook_precommit():
         git(root, "add", "--", *paths)
 
 
+def log_error(where, exc):
+    log = os.path.expanduser("~/.cache/why/errors.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "a") as f:
+        f.write(f"{datetime.datetime.now().isoformat()} {where} {exc!r}\n")
+
+
+def prune_sessions(root, days=7):
+    """Session state files of sessions idle for a week are dropped (they only hold what was shown)."""
+    pd, cutoff = pending_dir(root), datetime.datetime.now().timestamp() - days * 86400
+    for n in os.listdir(pd) if os.path.isdir(pd) else []:
+        p = os.path.join(pd, n)
+        if (n.startswith("session-") or n == "state.json") and os.path.getmtime(p) < cutoff:
+            os.remove(p)
+
+
 def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
@@ -2100,13 +2444,16 @@ def main(argv):
                 with open(os.environ["WHY_DEBUG"], "a") as f:
                     f.write(f"{argv[2]} {raw}\n")
             inp = json.loads(raw)
-            {"start": hook_start, "stop": hook_stop, "read": hook_read, "edit": hook_edit, "bash": hook_bash,
-             "subagentstop": lambda i: hook_stop(i, agent=i.get("agent_id") or "?")}[argv[2]](inp)
+            fn = {"start": hook_start, "stop": hook_stop, "read": hook_read, "edit": hook_edit, "bash": hook_bash,
+                  "subagentstop": lambda i: hook_stop(i, agent=i.get("agent_id") or "?")}[argv[2]]
+            root = repo_root(inp.get("cwd") or os.getcwd())
+            if root and os.path.isdir(os.path.join(root, ".why")):
+                with locked(root):
+                    fn(inp)
+            else:
+                fn(inp)
         except Exception as exc:  # a hook must never break the agent
-            log = os.path.expanduser("~/.cache/why/errors.log")
-            os.makedirs(os.path.dirname(log), exist_ok=True)
-            with open(log, "a") as f:
-                f.write(f"{datetime.datetime.now().isoformat()} {argv[2:]} {exc!r}\n")
+            log_error(argv[2:], exc)
         return
     if cmd == "add":
         cmd_add(argv[2:])
@@ -2123,6 +2470,8 @@ def main(argv):
         cmd_diff(argv[2] if len(argv) == 3 else "HEAD")
     elif cmd == "deleted":
         cmd_deleted(argv[2] if len(argv) > 2 else "")
+    elif cmd == "fsck":
+        cmd_fsck("--fix" in argv[2:])
     elif cmd == "pending":
         cmd_pending(argv[2] if len(argv) > 2 else ".")
     elif cmd == "init":

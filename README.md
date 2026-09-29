@@ -8,7 +8,7 @@ Git records *what* changed. `why` records *why* an agent created, updated, or de
 | When | Hook | What happens |
 |---|---|---|
 | Session starts | SessionStart | Snapshot the working tree (to detect shell edits) and HEAD; read commits made since the last session (see Git history); inject a short primer: reasons arrive automatically, don't read raw `.why/*.jsonl` |
-| Agent edits a file | PostToolUse Edit/Write | Record which lines changed (only the changed ones, plus removed lines as deletions); ask for the reason. If the edit made recorded reasons outdated, list them (a `user` one: stop and ask the user) and record the new reason as superseding them |
+| Agent edits a file | PostToolUse Edit/Write | Record which lines changed, from the whole before/after diff (only the changed lines, plus removed lines as deletions; `replace_all` and rewrites included); ask for the reason. If the edit made recorded reasons outdated, list them (a `user` one: stop and ask the user) and record the new reason as superseding them |
 | Agent runs a shell command | PostToolUse Bash | Compare the tree with the snapshot and HEAD: `sed -i`, scripts, generators, `rm`, `mv`, and edits committed in the same command are caught like edits; git rearranging code (`stash`, `checkout`, `pull`, `merge`, `rebase`, `reset`) asks for nothing. Scratch files created and removed in the session are ignored. Shell *reads* (`cat`, `head`, `sed -n a,bp`, `grep -n`, ...) get reasons too, narrowed to the lines shown |
 | Agent reads a file | PostToolUse Read | If recorded reasons cover the lines read, inject them after the file content; otherwise nothing |
 | Agent tries to finish | Stop | If this session left changes without a reason, block (at most twice per turn, so it never loops) and list them. If it changed nothing but ended by citing a `user` reason it was shown (it stopped on a conflict or advised against a change), ask once for a `decision:` record |
@@ -17,17 +17,34 @@ Git records *what* changed. `why` records *why* an agent created, updated, or de
 Reasons are tied to the **text** of the lines, not line numbers: they follow code that moves,
 survive edits to neighbouring lines, and disappear once their own lines change (outdated).
 
+**Duplicated code.** A reason on text that occurs more than once in its file must still match one
+of its neighbouring lines; when its own copy is removed it reads as outdated instead of jumping to
+another copy. A deletion reason is placed by both neighbours, or by one that is unique in the file
+and distinctive (not `return result`).
+
 **Moves.** A reason belongs to its code, not its file. When code carrying a reason appears in another
-file (Edit, Write, a refactor script, `mv`), the reason is copied there, shown as `(from <file>)`, and
-the old file's history records `moved to <file>`. Renames detected by content similarity carry the whole
-history. Code must be identifiable to carry a reason: 2+ lines, one line of 20+ characters, or one line
-with a distinctive name (`MAX_TITLE = 500`), unique in the destination; `x = 1` or `import time` don't.
-Deletion reasons carry when both neighbouring lines still sit side by side in the new file. In a live
-refactor of a 160-line file into three modules, 18 of 20 visible reasons followed the code.
+file (Edit, Write, a refactor script, `mv`) *and is gone from the file it came from*, the reason is
+carried there, shown as `(from <file>)`, and the old file's history records `moved to <file>`.
+Refactors usually write the new file first and remove the old code afterwards: the reason is carried
+when the removal happens in the same session. Code that stays in both files is a copy and carries
+nothing (a shared `logger = logging.getLogger(__name__)` doesn't spread one file's reason). Code must
+be identifiable to carry a reason: 2+ lines, one line of 20+ characters, or one line with a
+distinctive name (`MAX_TITLE = 500`), unique in the destination; single import lines never carry.
+Deletion reasons carry when both neighbouring lines still sit side by side in the new file. A renamed
+file keeps its history through a one-line `renamed-from` pointer that reads follow.
 
 Display rules: identical reasons are shown once with all their line ranges; each reason is shown
 at most once per session (reset at compaction); past 20 items, verified reasons outrank deletions,
-which outrank choices, and the number omitted is stated (`why show <file>` lists all).
+which outrank choices, and the number omitted is stated (`why show <file>` lists all). One shell
+command injects at most about 6 KB of reasons: a broad `grep` gets the first files' reasons and a
+list of the other files that have some.
+
+**Cost.** Commands that can't change files (`cat`, `grep`, `ls`, `git status`, ... with no
+redirection) skip change detection. Otherwise one batched `git hash-object` hashes the changed files;
+only files up to 1 MB are stored in git's object database. Checking whether a `user` quote describes
+a line reads an evenly spaced sample of at most 2,000 files. Measured: a shell hook with 1,000
+untracked files went from 5.1 s to 0.13 s (0.05 s for `ls`); a `user:` add on 30,000 files from 2.4 s
+to 0.23 s.
 
 ## Every reason carries its source
 
@@ -124,6 +141,7 @@ why blame <file>[:a-b]              each line's last commit with the reasons cov
 why diff [A[..B]]                   reasons added / no longer applying between revisions
 why deleted [text]                  search removed code, removed files and reverted commits, with reasons
 why pending [dir]                   list changes still waiting for a reason
+why fsck [--fix]                    check .why for unreadable or duplicate lines and orphaned files
 ```
 
 `why add` validates every target and source first and writes nothing if any fails (text not found
@@ -147,9 +165,15 @@ variable is set (`CLAUDECODE`, `AI_AGENT`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_SAND
 history only: `moved`, `reverted`, `commit-file`. Optional fields: `supersedes`, `via` (a cited user
 reason), `evidence` (the command behind a `found` quote), `reverted_in`, `commit`, `moved_from`.
 Every entry records its `session`, so it can be traced to the transcript. Commits aren't stored:
-`git blame` of the `.why` file gives them.
-Working state lives in `.why/.pending/` (git-ignored): pending changes, the session snapshot, and the
-last HEAD `why` saw.
+`git blame` of the `.why` file gives them. Every entry carries `"v": 1`, the format version; entries
+from a newer `why` are reported. An exact duplicate line (a union merge after a cherry-pick) is read
+once, and lines that aren't valid JSON are reported, never silently dropped. `why fsck` lists
+unreadable and duplicate lines and files whose code is gone with no recorded deletion or rename;
+`why fsck --fix` removes unreadable and duplicate lines (they stay in git history).
+Working state lives in `.why/.pending/` (git-ignored): pending changes, the shared tree baseline
+(`tree.json`), one small state file per session (what it was shown and asked), and the last HEAD `why`
+saw. Hooks take a lock, so parallel sessions and parallel tool calls in one checkout neither hide nor
+double-record each other's changes.
 
 **Secrets.** `.why/` is committed and keeps removed code, so secrets are replaced with `<redacted>`
 before anything is written (code text, removed text, neighbours, quotes, reasons, evidence commands):
@@ -163,7 +187,11 @@ attached to a line that holds a secret.
 - Reasons are per repository; a lesson learned in one repo doesn't reach another.
 - `choice` reasons are unverified by design; the label tells the next agent to challenge them.
 - When any line in a recorded range changes, the whole reason is hidden (conservative).
-- Changes made by a human in an editor between agent commands are attributed to the next shell command.
+- Changes made by a human in an editor between agent commands are attributed to the next shell command
+  that can write files.
+- Two sessions editing the same checkout at the same moment: a change is charged to whichever
+  session's hook sees it first.
+- The `user`-quote relevance check estimates term frequency from a sample on repos over 2,000 files.
 - Hook errors never block the agent; they are logged to `~/.cache/why/errors.log`.
 - A reason recorded after its code was committed lands in the next commit.
 - Commits outside sessions are read up to 200 at a time; merge commits themselves are skipped (the

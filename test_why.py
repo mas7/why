@@ -10,7 +10,7 @@ import unittest
 
 WHY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "why.py")
 AGENT_ENV = ("CLAUDE_PROJECT_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT", "CODEX_SANDBOX", "CURSOR_AGENT",
-             "GEMINI_CLI")  # tests may run inside an agent; agent mode is opted into per call
+             "GEMINI_CLI", "CLAUDE_CODE_SESSION_ID")  # tests may run inside an agent; agent mode is opted into per call
 
 
 def run(args, cwd, stdin=None, env=None):
@@ -141,10 +141,10 @@ class WhyTest(unittest.TestCase):
                              "session_id": session or f"read{self.n}"}, self.dir)
 
     def add(self, target, reason):
-        return run(["add", target, reason], self.dir, env={"CLAUDECODE": "1"})
+        return run(["add", target, reason], self.dir, env={"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s"})
 
     def add_many(self, *pairs):
-        return run(["add", *pairs], self.dir, env={"CLAUDECODE": "1"})
+        return run(["add", *pairs], self.dir, env={"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s"})
 
     # --- tests ---
 
@@ -190,7 +190,7 @@ class WhyTest(unittest.TestCase):
     def test_deleted_lines_are_shown_at_the_gap(self):
         self.write("a = 1\nlegacy_cache()\nwarm()\nb = 2\n")
         ctx = self.edit("legacy_cache()\nwarm()\n", "")
-        self.assertIn("removed lines 2-3", ctx)
+        self.assertIn("removed 2 lines at line 2", ctx)
         self.add(pending_id(ctx), "legacy cache keyed by user id only would leak data across tenants")
         shown = self.read_hook()
         self.assertIn("deleted 2 lines here", shown)
@@ -383,10 +383,13 @@ class WhyTest(unittest.TestCase):
         users = os.path.join(self.dir, "users.py")
         moved = "def get_user(uid):\n    return db.find(uid, strict=True)\n"
         self.write(moved, users)
-        out = hook("edit", {"tool_name": "Write", "tool_use_id": "w", "session_id": "s2", "cwd": self.dir,
+        out = hook("edit", {"tool_name": "Write", "tool_use_id": "w", "session_id": "s", "cwd": self.dir,
                             "tool_input": {"file_path": users, "content": moved},
                             "tool_response": {"type": "create"}}, self.dir)
-        self.assertIn("carried 1 reason(s) into users.py from app.py", out)
+        self.assertNotIn("carried", out)  # still in app.py: a copy so far
+        out = self.edit("def get_user(uid):\n    return db.find(uid, strict=True)\n\n\n", "", transcript=None)
+        self.assertIn("carried 1 reason(s) into users.py from app.py", out)  # removed from app.py: a move
+        self.assertNotIn("made recorded reasons outdated", out)
         self.file = users
         self.assertIn("(from app.py) choice (unverified): strict lookups", self.read_hook())
         self.file = os.path.join(self.dir, "app.py")
@@ -410,9 +413,10 @@ class WhyTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         other = os.path.join(self.dir, "limits.py")
         self.write("MAX_TITLE = 120\n", other)
-        out = hook("edit", {"tool_name": "Write", "tool_use_id": "w", "session_id": "s", "cwd": self.dir,
-                            "tool_input": {"file_path": other, "content": "MAX_TITLE = 120\n"},
-                            "tool_response": {"type": "create"}}, self.dir)
+        hook("edit", {"tool_name": "Write", "tool_use_id": "w", "session_id": "s", "cwd": self.dir,
+                      "tool_input": {"file_path": other, "content": "MAX_TITLE = 120\n"},
+                      "tool_response": {"type": "create"}}, self.dir)
+        out = self.edit("MAX_TITLE = 120\n", "")
         self.assertIn("carried 1 reason(s) into limits.py", out)
 
     def test_identical_existing_line_elsewhere_is_not_a_move(self):
@@ -925,6 +929,186 @@ class WhyTest(unittest.TestCase):
         self.start()
         self.add("app.py::return 1", "helper returns one because callers only count a single page")
         self.assertIn(" s      current", run(["log", "app.py"], self.dir).stdout)
+
+    # --- tier 3: anchoring, moves, concurrency, robustness, cost, storage ---
+
+    def test_reason_on_duplicated_code_goes_outdated_not_to_the_other_copy(self):
+        check = "    if not user.is_admin:\n        raise Forbidden()"
+        self.write(f"def export_csv(user):\n{check}\n    return dump()\n\n\ndef delete_user(user):\n{check}\n    return drop()\n")
+        r = self.add("app.py:2-3", "exports contain every user's email so only admins may run them")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.write(f"def export_csv(user):\n    audit(user)\n    return dump()\n\n\ndef delete_user(user):\n{check}\n    return drop()\n")
+        self.assertIsNone(self.read_hook())  # not moved onto delete_user's check
+        self.assertIn("OUTDATED", run(["log", "app.py"], self.dir).stdout)
+
+    def test_deletion_reason_does_not_land_on_a_generic_line(self):
+        self.write("def legacy_import(data):\n    result = parse(data)\n    result = migrate_v1(result)\n    return result\n"
+                   "\n\ndef load(data):\n    return result\n")
+        ctx = self.edit("    result = migrate_v1(result)\n", "")
+        self.add(pending_id(ctx), "v1 files were all migrated in 2024 so the upgrade step is dead code")
+        self.write("def load(data):\n    return result\n")  # legacy_import removed entirely
+        self.assertIsNone(self.read_hook())
+
+    def test_boilerplate_copy_is_not_a_move(self):
+        billing = os.path.join(self.dir, "billing.py")
+        self.write("import logging\nlogger = logging.getLogger(__name__)\n", billing)
+        r = self.add("billing.py::logger = logging", "billing logs go to the PCI audit channel, so keep this logger")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        other = os.path.join(self.dir, "export.py")
+        content = "import logging\nlogger = logging.getLogger(__name__)\n\n\ndef run():\n    return 1\n"
+        self.write(content, other)
+        out = hook("edit", {"tool_name": "Write", "session_id": "s", "cwd": self.dir,
+                            "tool_input": {"file_path": other, "content": content}, "tool_response": {"type": "create"}},
+                   self.dir)
+        self.assertNotIn("carried", out)
+        self.assertNotIn("moved", run(["log", "billing.py"], self.dir).stdout)
+
+    def test_second_session_does_not_hide_the_first_sessions_shell_edit(self):
+        self.start()
+        hook("start", {"hook_event_name": "SessionStart", "session_id": "B", "cwd": self.dir}, self.dir)
+        self.write(self.read().replace("    return 1", "    return 2"))
+        ctx = self.bash("sed -i '' 's/return 1/return 2/' app.py")
+        self.assertIn("app.py (line 6)", ctx)
+        self.assertIsNone(hook("bash", {"tool_name": "Bash", "session_id": "B", "cwd": self.dir,
+                                        "tool_input": {"command": "true x"}}, self.dir))  # not counted twice
+
+    def test_parallel_hooks_record_a_change_once(self):
+        self.start()
+        self.write(self.read().replace("    return 1", "    return 2"))
+        payload = json.dumps({"tool_name": "Bash", "session_id": "s", "cwd": self.dir,
+                              "tool_input": {"command": "sed -i '' 's/1/2/' app.py"}})
+        e = {k: v for k, v in os.environ.items() if k not in AGENT_ENV}
+        procs = [subprocess.Popen([sys.executable, WHY, "hook", "bash"], cwd=self.dir, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, env=e) for _ in range(8)]
+        for p in procs:
+            p.stdin.write(payload)
+        for p in procs:
+            p.stdin.close()  # all eight read the payload at once
+        outs = [p.stdout.read() for p in procs]
+        [p.wait() for p in procs]
+        self.assertEqual(sum("changed code" in o for o in outs), 1)
+        self.assertEqual(len(run(["pending"], self.dir).stdout.strip().splitlines()), 1)
+
+    def test_non_utf8_file_does_not_stop_shell_detection(self):
+        self.start()
+        with open(os.path.join(self.dir, "legacy.txt"), "wb") as f:
+            f.write(b"caf\xe9 menu\n")
+        self.bash("printf 'caf\\xe9 menu' > legacy.txt")
+        with open(os.path.join(self.dir, "legacy.txt"), "wb") as f:
+            f.write(b"caf\xe9 menu du jour\n")
+        self.write(self.read().replace("    return 1", "    return 2"))
+        ctx = self.bash("sed -i '' 's/return 1/return 2/' app.py legacy.txt")
+        self.assertIn("app.py (line 6)", ctx)
+
+    def test_replace_all_records_every_site(self):
+        self.write("log('start')\na = 1\nlog('start')\nb = 2\nlog('start')\n")
+        content = self.read()
+        self.write(content.replace("log('start')", "log('start', level=DEBUG)"))
+        ctx = hook("edit", {"tool_name": "Edit", "session_id": "s", "cwd": self.dir,
+                            "tool_input": {"file_path": self.file, "old_string": "log('start')",
+                                           "new_string": "log('start', level=DEBUG)", "replace_all": True},
+                            "tool_response": {"originalFile": content}}, self.dir)
+        for n in (1, 3, 5):
+            self.assertIn(f"line {n}", ctx)
+
+    def test_write_rewrite_records_removed_code(self):
+        content = self.read()
+        new = "def get_user(uid):\n    return db.find(uid)\n"
+        self.write(new)
+        ctx = hook("edit", {"tool_name": "Write", "session_id": "s", "cwd": self.dir,
+                            "tool_input": {"file_path": self.file, "content": new},
+                            "tool_response": {"type": "update", "originalFile": content}}, self.dir)
+        self.assertIn("rewrote app.py", ctx)
+        self.add(pending_id(ctx), "helper was only used by the removed legacy report")
+        self.assertIn("def helper", run(["deleted", "helper"], self.dir).stdout)
+
+    def test_read_only_commands_skip_change_detection(self):
+        self.start()
+        self.write(self.read().replace("    return 1", "    return 2"))
+        self.assertIsNone(self.bash("cat app.py | grep return"))
+        self.assertIsNone(self.bash("git status && git diff"))
+        self.assertIn("app.py (line 6)", self.bash("python3 gen.py"))  # the next command that can write
+
+    def test_broad_search_injects_a_bounded_amount(self):
+        for i in range(30):
+            p = os.path.join(self.dir, f"m{i}.py")
+            self.write("".join(f"value_{j} = compute_{j}()  # tuned\n" for j in range(12)), p)
+            self.add_many(*[x for j in range(12) for x in (f"m{i}.py:{j + 1}",
+                            f"value {j} of module {i} is tuned for the nightly batch window")])
+        out = "\n".join(f"m{i}.py:{j + 1}:value_{j} = compute_{j}()  # tuned" for i in range(30) for j in range(12))
+        ctx = hook("bash", {"tool_name": "Bash", "session_id": "g", "cwd": self.dir,
+                            "tool_input": {"command": "grep -rn tuned ."}, "tool_response": {"stdout": out}}, self.dir)
+        self.assertLess(len(ctx), 7000)
+        self.assertIn("more file(s) in this output have recorded reasons", ctx)
+
+    def test_fsck_reports_and_fixes(self):
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        p = os.path.join(self.dir, ".why", "app.py.jsonl")
+        with open(p) as f:
+            line = f.read().strip()
+        self.assertEqual(json.loads(line)["v"], 1)  # format version
+        with open(p, "a") as f:
+            f.write(line + "\n<<<<<<< HEAD\n")
+        self.assertEqual(run(["log", "app.py"], self.dir).stdout.count("pair count"), 1)  # duplicate read once
+        self.assertIn("unreadable", run(["log", "app.py"], self.dir).stderr)
+        out = run(["fsck"], self.dir).stdout
+        self.assertIn("1 unreadable line(s): 3", out)
+        self.assertIn("1 duplicate line(s)", out)
+        run(["fsck", "--fix"], self.dir)
+        self.assertIn("consistent", run(["fsck"], self.dir).stdout)
+
+    def test_rename_stores_a_pointer_not_a_copy(self):
+        ctx = self.edit("    return 1", "    return 2  # pair count")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        self.commit_all("c")
+        self.start()
+        os.rename(self.file, os.path.join(self.dir, "core.py"))
+        self.bash("mv app.py core.py")
+        with open(os.path.join(self.dir, ".why", "core.py.jsonl")) as f:
+            stored = [json.loads(l) for l in f if l.strip()]
+        self.assertEqual([e["op"] for e in stored], ["renamed-from"])
+        self.assertIn("(from app.py)", run(["show", "core.py"], self.dir).stdout)
+
+    def test_git_merge_across_a_rename(self):
+        run(["init"], self.dir)
+        self.commit_all("init why")
+        self.sh("git checkout -qb feature")
+        self.write(self.read().replace("    return 1", "    return 45"))
+        self.add("app.py::return 45", "the reports backend needs forty five seconds at month end")
+        self.commit_all("timeout")
+        self.sh("git checkout -q master 2>/dev/null || git checkout -q main")
+        self.sh("git mv app.py client.py && git commit -qm rename && git merge -q --no-edit feature")
+        self.assertIn("forty five seconds", run(["show", "client.py"], self.dir).stdout)
+
+    def test_cherry_pick_then_merge_shows_a_reason_once(self):
+        run(["init"], self.dir)
+        self.commit_all("init why")
+        self.sh("git checkout -qb feature")
+        self.write(self.read().replace("    return 1", "    return 8"))
+        self.add("app.py::return 8", "eight retries because the upstream drops more calls at night")
+        self.commit_all("retries")
+        self.add("app.py::def helper", "helper stays tiny because the pager stubs it in every test")
+        self.commit_all("second reason")
+        self.sh("git checkout -q master 2>/dev/null || git checkout -q main")
+        self.add("app.py::def get_user", "users are looked up by id only because emails change")
+        self.commit_all("main own reason")
+        self.sh("git cherry-pick feature~1 >/dev/null && git merge -q --no-edit feature")
+        with open(os.path.join(self.dir, ".why", "app.py.jsonl")) as f:
+            self.assertEqual(f.read().count("upstream drops more calls"), 2)  # union merge kept both copies
+        self.assertEqual(run(["log", "app.py"], self.dir).stdout.count("upstream drops more calls"), 1)
+
+    def test_rebase_keeps_reasons(self):
+        run(["init"], self.dir)
+        self.commit_all("init why")
+        self.sh("git checkout -qb feature")
+        self.write(self.read().replace("    return 1", "    return 8"))
+        self.add("app.py::return 8", "eight retries because the upstream drops more calls at night")
+        self.commit_all("retries")
+        self.sh("git checkout -q master 2>/dev/null || git checkout -q main")
+        self.sh("echo x > other.txt && git add other.txt && git commit -qm other")
+        self.sh("git checkout -q feature && git rebase -q master 2>/dev/null || git rebase -q main")
+        self.assertIn("upstream drops more calls", run(["show", "app.py"], self.dir).stdout)
 
 
 if __name__ == "__main__":
