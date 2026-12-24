@@ -29,11 +29,14 @@ Refactors usually write the new file first and remove the old code afterwards: t
 when the removal happens in the same session. Code that stays in both files is a copy and carries
 nothing (a shared `logger = logging.getLogger(__name__)` doesn't spread one file's reason). Code must
 be identifiable to carry a reason: 2+ lines, one line of 20+ characters, or one line with a
-distinctive name (`MAX_TITLE = 500`), unique in the destination; single import lines never carry.
+distinctive name (`MAX_TITLE = 500`), unique in the destination.
 Deletion reasons carry when both neighbouring lines still sit side by side in the new file. A renamed
 file keeps its history through a one-line `renamed-from` pointer that reads follow.
 
-Display rules: identical reasons are shown once with all their line ranges; each reason is shown
+Display rules: the legend (what user/found/choice mean, stop on a conflicting `user` reason) is sent
+with the first `<why>` block of a session and again after compaction, not with every block (a
+quarter of the injected text in a full read of the splitter repo); identical reasons are shown once
+with all their line ranges; each reason is shown
 at most once per session (reset at compaction); past 20 items, verified reasons outrank deletions,
 which outrank choices, and the number omitted is stated (`why show <file>` lists all). One shell
 command injects at most about 6 KB of reasons: a broad `grep` gets the first files' reasons and a
@@ -54,7 +57,7 @@ from, and quoted sources are checked mechanically against the session transcript
 
 | Source | Written as | Checked |
 |---|---|---|
-| `user` | `user: "<the user's exact words>" <reason>` | the quote's words appear, in order, in the user's messages (contractions and parenthetical asides tolerated). Meaning must survive: no negation skipped inside or just before the quote ("Don't use floats for money" is not "use floats for money"), no joining the end of one sentence to the start of the next, not from a question ("Should we use floats?"; "Could you ...?" is a request and passes), and 3+ words or a whole sentence |
+| `user` | `user: "<the user's exact words>" <reason>` | the quote's words appear, in order, in the user's messages (contractions and parenthetical asides tolerated). Meaning must survive: no negation skipped inside or just before the quote ("Don't use floats for money" is not "use floats for money"), no joining the end of one sentence to the start of the next, not from a question ("Should we use floats?"; "Could you ...?" is a request and passes), and 3+ words or a whole sentence. The quote may itself contain quote marks, escaped or not (`user: "add \"<title>\" --due ..."`), and may follow a short lead-in (`user: task says '...' so ...`) |
 | `found` | `found: "<exact command/test output>" <reason>` | the quote appears in a tool result of this session, and the agent hadn't written those words itself before that call (`echo`, a file it wrote then read). The output of `why` and of anything reading `.why/`, and injected text, don't count. The command that produced it is stored and shown by `why log` |
 | `choice` | `choice: <reason>` (default) | not checkable: shown as unverified |
 | choice for a user goal | automatic | a `user` quote that doesn't mention anything on the lines it's attached to (no shared term between the user's sentence and the code) describes the *goal*, not the *means*: it's stored as `choice (unverified) for user goal "<quote>"`. "Two terminals" says nothing about `PRAGMA journal_mode=WAL`, so WAL stays an unverified choice even when justified with the user's words |
@@ -107,9 +110,12 @@ ends: `supersedes #a1b2c3d4` and `superseded by #...: <new reason>`.
 
 ## Install
 
+Needs Python 3.9 or later, git, and macOS or Linux. It has no other dependencies. The hooks are for Claude Code.
+
 ```bash
-chmod +x ~/Herd/why/why.py && ln -s ~/Herd/why/why.py ~/.local/bin/why   # once; any dir on PATH
-why init /path/to/repo                                                  # per repo
+git clone https://github.com/mas7/why.git ~/why
+mkdir -p ~/.local/bin && ln -s ~/why/why.py ~/.local/bin/why   # once; any dir on PATH
+why init /path/to/repo                                         # per repo
 ```
 
 `init` adds the hooks and an allow rule for `why add` to `.claude/settings.json`,
@@ -127,10 +133,14 @@ installs it in a clone of a repo that uses `why`, when no pre-commit hook exists
 
 ```
 why init [dir]                      install hooks into a repo
-why add <target> "<reason>" [...]   record one or more reasons; <target> is:
-                                      <id>            a pending change (id comes from the hook)
+why add <target> "<reason>" [...]   record one or more reasons (`why add --help`); <target> is:
+                                      <id>            a pending change (id comes from the hook); an id
+                                                      already recorded this session takes another reason
                                       <file>          the whole file
-                                      <file>::"text"  the one line containing text (preferred)
+                                      <file>::"text"  the code containing text (preferred): spacing may
+                                                      differ, a statement may span lines; text on several
+                                                      lines resolves to the copy inside this command's
+                                                      pending change; <file>::12 means line 12
                                       <file>:a-b      lines a-b
 why show <file> [--lines a-b] [--at <rev>]
                                     print reasons for a file's lines, now or at a revision
@@ -140,12 +150,15 @@ why log <file>[:a-b]                full history, oldest first: every reason eve
 why blame <file>[:a-b]              each line's last commit with the reasons covering it and their commits
 why diff [A[..B]]                   reasons added / no longer applying between revisions
 why deleted [text]                  search removed code, removed files and reverted commits, with reasons
+why search <words>                  every reason, current or past, mentioning all the words (stems match:
+                                    "concurrency" finds "concurrent"); current ones first
 why pending [dir]                   list changes still waiting for a reason
 why fsck [--fix]                    check .why for unreadable or duplicate lines and orphaned files
 ```
 
 `why add` validates every target and source first and writes nothing if any fails (text not found
-or ambiguous, blank lines, quote not in the session, vague or restated reason). Source `human` is
+or ambiguous, blank lines, quote not in the session, vague or restated reason, a reason longer than
+400 characters not counting its quote, or a reason with a `file::"code"` target pasted into it). Source `human` is
 recorded only for a person at a terminal: stdin and stdout are a TTY and no agent environment
 variable is set (`CLAUDECODE`, `AI_AGENT`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_SANDBOX`, `CURSOR_AGENT`,
 `GEMINI_CLI`). Anything else (an agent that unset `CLAUDECODE`, a script, CI) is recorded as
@@ -209,3 +222,20 @@ attached to a line that holds a secret.
 ```bash
 python3 -m unittest test_why -v
 ```
+
+## Benchmarks (`bench/`)
+
+- `harvest.py <project-dir-glob>`: mines real Claude Code transcripts of sessions that used why for
+  failed `why add` calls (by kind), injected characters, raw `.why` reads and Stop blocks.
+- `live_eval.py <repo>`: sessions, commits, recorded reasons and failed calls in a real repo since
+  `why init`.
+- `overhead.py <repo>`: characters injected when one session reads every file with reasons.
+- `midtask/run.sh <dir> [model]` + `check.py`: a correction given mid-session (resumed) must be
+  recorded as the user's reason, supersede the old one, and stop a later session from reverting it.
+- `splitter/run.sh <dir> <first> <last> [model]` + `score.py`: the 12-session shared-expenses benchmark
+  (`PLAN.md`); scores kept decisions and cited reasons per session, and reasons surviving the
+  session 8 refactor.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

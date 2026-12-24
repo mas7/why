@@ -1,0 +1,1 @@
+Reports should convert amounts with today's exchange rate.

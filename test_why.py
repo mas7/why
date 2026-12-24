@@ -343,7 +343,7 @@ class WhyTest(unittest.TestCase):
 
     def test_session_start_primer_and_format_once(self):
         r = run(["hook", "start"], self.dir, stdin=json.dumps({"session_id": "s", "cwd": self.dir}))
-        self.assertIn("Don't read .why/*.jsonl", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("Don't read or grep .why/*.jsonl", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
         first = self.edit("    return 1", "    return 2")
         second = self.edit("    return db.find(uid)", "    return db.get(uid)")
         self.assertIn("Start each reason with its source", first)
@@ -599,7 +599,7 @@ class WhyTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("app.py line 4", r.stdout)
         r = self.add_many("app.py::x = 1", "some reason with enough words here")
-        self.assertIn("matches lines 2, 6", r.stderr)
+        self.assertIn("is on more than one line of app.py; quote more specific text or use a line number: app.py:2, app.py:6", r.stderr)
         r = self.add_many("app.py:3", "some reason with enough words here")
         self.assertIn("blank", r.stderr)
         r = self.add_many("app.py::nowhere", "some reason with enough words here")
@@ -743,7 +743,7 @@ class WhyTest(unittest.TestCase):
 
     def test_edit_committed_in_the_same_command_is_captured(self):
         self.start()
-        cmd = "sed -i '' 's/return 1/return 2/' app.py && git commit -qam 'two'"
+        cmd = "sed -i.bak 's/return 1/return 2/' app.py && rm app.py.bak && git commit -qam 'two'"  # GNU and BSD sed
         self.sh(cmd)
         ctx = self.bash(cmd)
         self.assertIn("app.py (line 6)", ctx)  # clean before and after, but committed in between
@@ -871,6 +871,7 @@ class WhyTest(unittest.TestCase):
         out = stop("I did not raise it: titles are limited to 120 characters because of the phone widget.")
         self.assertEqual(out["decision"], "block")
         self.assertIn("decision:", out["reason"])
+        self.assertIn("full answer to the user again", out["reason"])  # the last message is the one shown
         self.assertIsNone(stop("I did not raise it: titles are limited to 120 characters."))  # asked once
         r = self.add("app.py::return 120", "decision: user asked for 500-char titles; advised keeping 120 for "
                                           "the phone widget; waiting for their answer")
@@ -1109,6 +1110,137 @@ class WhyTest(unittest.TestCase):
         self.sh("echo x > other.txt && git add other.txt && git commit -qm other")
         self.sh("git checkout -q feature && git rebase -q master 2>/dev/null || git rebase -q main")
         self.assertIn("upstream drops more calls", run(["show", "app.py"], self.dir).stdout)
+
+    # --- round 1: why add friction seen in real transcripts ---
+
+    def test_code_target_on_two_lines_picks_the_one_just_changed(self):
+        self.write("conversion = convert(amount)\nx = 1\n\n\ndef later():\n    return 1\n")
+        ctx = self.edit("    return 1", "    conversion = convert(amount)\n    return conversion")
+        r = self.add_many(pending_id(ctx), "later returns the converted amount so callers never convert twice",
+                          "app.py::conversion = convert(amount)", "choice: convert once at entry so the stored rate is reused")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("recorded app.py line 6", r.stdout)  # line 1 is the same text, outside this change
+
+    def test_code_target_with_digits_means_a_line_number(self):
+        self.write("MAX = 500\nLIMIT = 5\n")
+        r = self.add("app.py::1", "choice: five hundred matches the export page size limit")
+        self.assertIn("recorded app.py line 1", r.stdout)  # not the line containing "1"
+
+    def test_code_target_may_span_lines_and_spacing(self):
+        self.write("def rate(c):\n    if c not in RATES:\n        raise ValueError(c)\n    return RATES[c]\n")
+        r = self.add("app.py::if c not in RATES: raise ValueError(c)",
+                     "choice: unknown currencies fail loudly; returning 0 once billed a customer nothing")
+        self.assertIn("recorded app.py lines 2-3", r.stdout)
+
+    def test_quote_containing_quotes(self):
+        path = os.path.join(self.dir, "tq.jsonl")
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content":
+                'Support due dates: add "<title>" --due 2026-10-05 14:00 sets one.'}}))
+        ctx = self.edit("    return 1", "    return 2", transcript=path)
+        r = self.add(pending_id(ctx), 'user: "add \\"<title>\\" --due 2026-10-05 14:00" nargs accepts the date and time')
+        self.assertEqual(r.returncode, 0, r.stderr)  # escaped inner quotes
+        ctx = self.edit("    return 2", "    return 3", transcript=path)
+        r = self.add(pending_id(ctx), 'user: "add "<title>" --due 2026-10-05 14:00" nargs accepts the date and time')
+        self.assertEqual(r.returncode, 0, r.stderr)  # unescaped inner quotes
+        self.assertIn('"add "&lt;title&gt;" --due 2026-10-05 14:00"', run(["show", "app.py"], self.dir).stdout)
+
+    def test_help(self):
+        r = run(["add", "--help"], self.dir)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("<file>::", r.stdout)
+        self.assertEqual(run(["--help"], self.dir).returncode, 0)
+
+    # --- round 2: search instead of grepping raw .why ---
+
+    def test_search_finds_current_and_past_reasons(self):
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because concurrent writers need a pair count")
+        self.write(self.read().replace("    return 2", "    return 3"))
+        self.add("app.py::def get_user", "choice: lookups by id only because emails change and writers are concurrent")
+        out = run(["search", "concurrent"], self.dir).stdout
+        self.assertLess(out.index("[current]"), out.index("[outdated]"))  # current first
+        self.assertIn("code: return 2", out)
+        self.assertIn("no recorded reason", run(["search", "kubernetes"], self.dir).stdout)
+        self.assertEqual(run(["search", "concurrent", "emails"], self.dir).stdout.count("[current]"), 1)  # all words
+        self.assertIn("[current]", run(["search", "concurrency"], self.dir).stdout)  # stem
+        self.assertEqual(run(["search", "concurrent emails"], self.dir).stdout.count("[current]"), 1)  # one argument
+
+    def test_grep_excluding_why_is_not_a_raw_read(self):
+        self.start()
+        self.assertIsNone(self.bash("git ls-files | grep -v '^.why/'"))
+
+    # --- round 3: token overhead ---
+
+    def test_legend_is_sent_once_per_session(self):
+        ctx = self.edit("    return 1", "    return 2")
+        self.add(pending_id(ctx), "helper returns two because callers expect a pair count")
+        other = os.path.join(self.dir, "b.py")
+        self.write("LIMIT = 10\n", other)
+        self.add("b.py::LIMIT = 10", "ten because the upstream API allows ten calls a second")
+        first = self.read_hook(session="L")
+        self.assertIn("stop and tell the user", first)
+        self.file = other
+        second = self.read_hook(session="L")
+        self.assertTrue(second.startswith('<why file="b.py">'))  # no legend the second time
+        self.start()  # a new session (or a compaction) gets it again
+        self.file = os.path.join(self.dir, "app.py")
+        self.assertIn("stop and tell the user", self.read_hook(session="s"))
+
+    # --- round 4: friction seen in the mid-task corrections benchmark ---
+
+    def test_recorded_id_can_take_another_reason(self):
+        ctx = self.edit("    return 1", "    return 2")
+        pid = pending_id(ctx)
+        self.add(pid, "helper returns two because callers expect a pair count")
+        r = self.add_many(pid, "choice: two also keeps the pager aligned with the export batches",
+                          "app.py::def get_user", "choice: lookups stay by id because emails change")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("another reason for this change", r.stdout)
+        self.assertEqual(run(["pending"], self.dir).stdout.strip(), "why: nothing pending")
+
+    def test_user_quote_after_a_short_lead_in(self):
+        ctx = self.edit("    return 1", "    return 120", transcript=self.transcript())
+        r = self.add(pending_id(ctx), "user: task says 'Titles are limited to 120 characters' so the widget never truncates")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('user "Titles are limited to 120 characters": task says so the widget never truncates',
+                      run(["show", "app.py"], self.dir).stdout)
+        r = self.add(pending_id(self.edit("    return 120", "    return 121", transcript=self.transcript())),
+                     "user: task says 'Titles are limited to 500 characters' so it fits")
+        self.assertIn("is not in the user's messages", r.stderr)  # still checked word for word
+
+    # --- round 5: friction and a regression found by the splitter benchmark ---
+
+    def test_long_user_quote_does_not_count_against_the_reason_limit(self):
+        path = os.path.join(self.dir, "long.jsonl")
+        sentence = ("Every request that changes data must write an entry to the audit log, including which token made "
+                    "the change, because disputes need a record of who changed what and when it happened, every time.")
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": sentence}}))
+        ctx = self.edit("    return 1", "    return 2", transcript=path)
+        r = self.add(pending_id(ctx), f'user: "{sentence}" ' + "the helper writes the audit row inside the same transaction " * 5)
+        self.assertEqual(r.returncode, 0, r.stderr)  # 190-char quote + 300-char reason
+
+    def test_target_inside_a_reason_is_rejected(self):
+        ctx = self.edit("    return 1", "    return 2")
+        r = self.add(pending_id(ctx), 'choice: tests/test_api.py::"self.thread = start()" runs the real server on a thread')
+        self.assertIn("contains a target", r.stderr)
+
+    def test_moved_import_line_carries_when_the_source_is_gone(self):
+        old = os.path.join(self.dir, "api.py")
+        self.write("from http.server import BaseHTTPRequestHandler, HTTPServer\n\n\ndef serve():\n    return 1\n", old)
+        self.add("api.py::from http.server import", "stdlib http.server because the project allows no dependencies")
+        self.commit_all("api")
+        self.start()
+        os.remove(old)
+        self.bash("rm api.py")
+        new = os.path.join(self.dir, "server.py")
+        content = "from http.server import BaseHTTPRequestHandler, HTTPServer\n\n\ndef run():\n    return 2\n"
+        self.write(content, new)
+        out = hook("edit", {"tool_name": "Write", "session_id": "s", "cwd": self.dir,
+                            "tool_input": {"file_path": new, "content": content}, "tool_response": {"type": "create"}},
+                   self.dir)
+        self.assertIn("carried 1 reason(s) into server.py from api.py", out)
 
 
 if __name__ == "__main__":

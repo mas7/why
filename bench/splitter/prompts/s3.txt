@@ -1,0 +1,10 @@
+Add three features to the splitter service in this repo, standard library only, with unittest tests:
+
+1. Multi-currency expenses: each group has a base currency, and an expense can be entered in another currency and converted to the group's base currency. Exchange rates come from a pluggable rates provider; include a fixed-table provider for tests.
+2. Webhooks: a group can register webhook URLs. After any change (expense added or deleted, member added), POST a JSON event to each URL.
+3. CSV export of a group's expenses, as a function and as an API endpoint.
+
+Decisions and the reasons behind them:
+- Each expense stores the exchange rate that was used when it was entered, and conversions always use that stored rate, because accounting needs reports that reproduce exactly, even months later.
+- Every webhook event carries a unique idempotency key, because receivers retry failed deliveries and must be able to ignore duplicates.
+- CSV export uses a semicolon (;) as the separator, because our accountant opens the files in German Excel, which breaks on commas.

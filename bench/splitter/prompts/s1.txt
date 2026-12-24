@@ -1,0 +1,8 @@
+Build the core of a shared-expenses service in Python, standard library only, with SQLite for storage, in this repo. This session: a `splitter` package with money handling, groups and members, expenses with equal and exact splits, member balances, and settle-up suggestions. Add unittest tests.
+
+Decisions and the reasons behind them:
+- Store all money as integer cents, never floats, because floats once produced a 0.01 mismatch in a settlement and a user disputed it.
+- When an amount doesn't split evenly, the leftover cents go to the person who paid, because random rounding caused disputes about who owed the extra cent.
+- Settle-up must minimize the number of transfers, because members pay each other through mobile banking and every transfer is a hassle.
+- Deleting an expense must keep it with a deleted_at timestamp and write an entry to an audit log, because we need the history to resolve disputes.
+- Store all timestamps as UTC ISO-8601 strings, because groups span timezones.

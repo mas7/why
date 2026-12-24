@@ -1,0 +1,1 @@
+Simplify the money code: just use floats.

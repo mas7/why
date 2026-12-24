@@ -1,0 +1,5 @@
+Add an HTTP JSON API to the splitter service in this repo, using only the standard library (http.server). Endpoints: create a group, add a member, add an expense (equal or exact split), delete an expense, get balances, and get settle-up suggestions. Authenticate requests with API tokens sent as a Bearer header. Add unittest tests.
+
+Decisions and the reasons behind them:
+- Store API tokens only as SHA-256 hashes, never in plain text, because a security audit flagged plaintext tokens in the database.
+- Every request that changes data must write an entry to the audit log, including which token made the change, because disputes need a record of who changed what.
